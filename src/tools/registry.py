@@ -225,7 +225,10 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="grep_search",
-                description="Regex search inside workspace/ files (including .scratch/ and incidents/).",
+                description=(
+                    "Regex search inside workspace/ files. To search spill files, "
+                    "set path to .scratch/ or a path inside it."
+                ),
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -443,10 +446,20 @@ class ToolRegistry:
             )
         regex = re.compile(pattern)
         root = self._resolve_jailed_path(raw_root, allow_skills=False)
+        scratch_root = self.workspace_dir / ".scratch"
+        cleaned_root = raw_root.strip()
+        lexical_root = Path(os.path.abspath(self.workspace_dir / cleaned_root))
+        skip_dirs = SKIP_GREP_DIRS
+        if not (
+            ".." not in Path(cleaned_root).parts
+            and lexical_root.is_relative_to(scratch_root)
+            and root.is_relative_to(scratch_root)
+        ):
+            skip_dirs = skip_dirs | {".scratch"}
         if root.is_file():
             files = [root]
         elif root.is_dir():
-            files = self._iter_pruned_grep_files(root)
+            files = self._iter_pruned_grep_files(root, skip_dirs=skip_dirs)
         else:
             files = iter(())
 
@@ -462,7 +475,7 @@ class ToolRegistry:
             if not resolved_file.is_relative_to(self.workspace_dir):
                 continue
             rel = file_path.relative_to(self.workspace_dir)
-            if any(part in SKIP_GREP_DIRS for part in rel.parts):
+            if any(part in skip_dirs for part in rel.parts):
                 continue
             try:
                 if file_path.stat().st_size > MAX_GREP_FILE_BYTES:
@@ -507,13 +520,17 @@ class ToolRegistry:
         )
 
     @staticmethod
-    def _iter_pruned_grep_files(root: Path) -> Iterator[Path]:
+    def _iter_pruned_grep_files(
+        root: Path,
+        *,
+        skip_dirs: frozenset[str],
+    ) -> Iterator[Path]:
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             current = Path(dirpath)
             dirnames[:] = sorted(
                 name
                 for name in dirnames
-                if name not in SKIP_GREP_DIRS and not (current / name).is_symlink()
+                if name not in skip_dirs and not (current / name).is_symlink()
             )
             for name in sorted(filenames):
                 yield current / name

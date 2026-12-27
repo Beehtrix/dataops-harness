@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import json
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
+from src.adapters.base import DataDiffSummary, SqlQueryResult, StorageAdapter
 from src.adapters.model_adapter import (
     AnthropicMessagesAdapter,
     FakeReplayModelAdapter,
@@ -13,6 +18,7 @@ from src.adapters.model_adapter import (
     TurnResponse,
 )
 from src.core.context import (
+    CheckpointStore,
     IncidentInput,
     Message,
     RunState,
@@ -24,8 +30,11 @@ from src.core.context import (
 from src.core.loop import HarnessLoop
 from src.core.policy import AntiThrashPolicy, LimitsPolicy, load_policies
 from src.hooks.anti_thrash import ANTI_THRASH_METADATA_KEY, AntiThrashHook
-from src.hooks.base import HookPipeline
+from src.hooks.base import HookPipeline, PreToolDecision, PreToolUseHook
 from src.hooks.compactor import FOLDED_MARKER, ContextCompactorHook
+from src.hooks.pii_redactor import PiiRedactorHook
+from src.hooks.policy_rbac import PolicyRbacHook
+from src.hooks.sql_guard import SqlGuardHook
 from src.tools.registry import ToolRegistry
 
 
@@ -1209,3 +1218,553 @@ def test_anti_thrash_non_error_strike_preserves_error_streak_in_same_batch(
     assert final_state.turn == 2
     assert final_state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 2
     assert "Error stagnation" in final_state.metadata["abort_reason"]
+
+
+def test_read_file_can_inspect_a_spill_without_creating_another(tmp_path: Path) -> None:
+    registry = ToolRegistry(workspace_dir=tmp_path)
+    compactor = ContextCompactorHook(workspace_root=tmp_path)
+    state = _make_state(run_id="run-1")
+    (tmp_path / ".scratch").mkdir()
+    (tmp_path / "big.log").write_text(("payload" * 6 + "\n") * 150, encoding="utf-8")
+
+    source = ToolCall(id="big", name="read_file", arguments={"path": ".scratch/../big.log"})
+    spill = compactor.on_post_tool_use(state, source, registry.execute(source))
+    assert spill.action == "modify"
+    path = ".scratch/run-1/big.txt"
+    assert path in spill.modified_output
+    read = ToolCall(id="inspect", name="read_file", arguments={"path": path})
+    result = registry.execute(read)
+    assert not result.is_error
+    assert len(result.output.splitlines()) > compactor.limits.compactor_max_lines
+    assert len(result.output) > compactor.limits.compactor_max_chars
+    decision = compactor.on_post_tool_use(state, read, result)
+    assert decision.action == "allow"
+    assert decision.modified_output is None
+    assert state.metadata["spilled_files"] == [path]
+    assert list((tmp_path / ".scratch").rglob("*.txt")) == [tmp_path / path]
+
+
+@pytest.mark.parametrize(
+    "path", [".", ".scratch/..", "sub/../.scratch", ".scratch/run", ".scratch/run/call.txt"]
+)
+def test_grep_search_only_visits_scratch_when_explicit(tmp_path: Path, path: str) -> None:
+    spill = tmp_path / ".scratch/run/call.txt"
+    spill.parent.mkdir(parents=True)
+    spill.write_text("needle in spill", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "app.py").write_text("needle in workspace", encoding="utf-8")
+    registry = ToolRegistry(workspace_dir=tmp_path)
+    call = ToolCall(id="g", name="grep_search", arguments={"pattern": "needle", "path": path})
+    result = registry.execute(call)
+    assert not result.is_error
+    if path in (".", ".scratch/.."):
+        assert result.output == "app.py:1: needle in workspace"
+    elif path == "sub/../.scratch":
+        assert result.output == "No matches found."
+    else:
+        assert result.output == ".scratch/run/call.txt:1: needle in spill"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Directory symlink fixture")
+def test_grep_alias_does_not_opt_into_scratch(tmp_path: Path) -> None:
+    scratch = tmp_path / ".scratch"
+    scratch.mkdir()
+    (scratch / "spill.txt").write_text("needle in spill", encoding="utf-8")
+    (tmp_path / "alias").symlink_to(scratch, target_is_directory=True)
+    call = ToolCall(id="g", name="grep_search", arguments={"pattern": "needle", "path": "alias"})
+    result = ToolRegistry(workspace_dir=tmp_path).execute(call)
+    assert result.output == "No matches found."
+
+
+@pytest.mark.parametrize(
+    ("tool", "content", "expected"),
+    [
+        (
+            "run_sql_readonly",
+            json.dumps(
+                {
+                    "sql": "SELECT order_date, total_gmv\nFROM fct_daily_gmv",
+                    "columns": ["order_date", "total_gmv"],
+                    "rows": [["2026-01-01", 1234.5], ["2026-01-02", 999.0]],
+                    "row_count": 2,
+                },
+                indent=2,
+            ),
+            ["SELECT order_date", "rows=2", "order_date,total_gmv", '["2026-01-01",1234.5]'],
+        ),
+        (
+            "query_lineage",
+            json.dumps(
+                {
+                    "root": "fct_daily_gmv",
+                    "direction": "upstream",
+                    "nodes": {"raw_orders": {}, "silver_orders": {}, "fct_daily_gmv": {}},
+                    "edges": [{"source": "raw_orders"}, {"source": "silver_orders"}],
+                },
+                indent=2,
+            ),
+            ["fct_daily_gmv", "upstream", "nodes=3", "raw_orders", "edges=2"],
+        ),
+        ("run_sql_readonly", '[\n  {"id": 1, "status": "ok"}\n]', ['"status":"ok"']),
+        ("run_sql_readonly", '{\n  "sql": "SELECT 1",\n', ["SELECT 1"]),
+        ("run_sql_readonly", '{"rows":[[' + "9" * 4305 + "]]}", ["rows"]),
+        ("query_lineage", "[" * 10005 + "]" * 10005, ["["]),
+        ("run_sql_readonly", '{"columns":' + "[" * 980 + "1" + "]" * 980 + "}", ["["]),
+    ],
+    ids=["sql", "lineage", "list", "truncated", "large-int", "deep", "deep-columns"],
+)
+def test_fold_keeps_a_bounded_one_line_preview(
+    tmp_path: Path, tool: str, content: str, expected: list[str]
+) -> None:
+    old = ToolCall(id="old", name=tool)
+    recent = ToolCall(id="recent", name="read_file", arguments={"path": "a.sql"})
+    state = _make_state(
+        turn=11,
+        messages=[
+            Message(role="assistant", tool_calls=[old]),
+            Message(role="tool", tool_call_id="old", tool_name=tool, content=content),
+            Message(role="assistant", tool_calls=[recent]),
+            Message(role="tool", tool_call_id="recent", tool_name="read_file", content="recent"),
+        ],
+    )
+    hook = ContextCompactorHook(workspace_root=tmp_path, recent_turns_to_keep=1)
+    hook.on_post_tool_use(
+        state, recent, ToolResult(tool_call_id="recent", name="read_file", output="recent")
+    )
+    preview = state.messages[1].content
+    assert preview.startswith(FOLDED_MARKER)
+    assert "\n" not in preview and len(preview) <= 200
+    assert all(part in preview for part in expected), preview
+    assert state.messages[3].content == "recent"
+
+
+@pytest.mark.parametrize("ceiling", ["Turn ceiling", "Cost ceiling", "Wall-clock budget"])
+def test_turn_20_finishes_its_batch_unless_a_hard_budget_trips(
+    tmp_path: Path, ceiling: str
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    source = ws / "a.sql"
+    source.write_text("SELECT 1;\n", encoding="utf-8")
+    patch = "--- a/a.sql\n+++ b/a.sql\n@@ -1 +1 @@\n-SELECT 1;\n+SELECT 2;\n"
+    limits = load_policies().limits
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    end = start + timedelta(seconds=limits.max_wall_clock_seconds)
+    clock = iter([start] * 20 + [end if ceiling == "Wall-clock budget" else start] * 2)
+    compactor = ContextCompactorHook(workspace_root=ws, limits=limits, now_fn=clock.__next__)
+    batch = TurnResponse(
+        tool_calls=[
+            ToolCall(id="dup", name="grep_search", arguments={"pattern": "SELECT"}),
+            ToolCall(id="dup", name="read_file", arguments={"path": "a.sql"}),
+            ToolCall(id="", name="apply_patch", arguments={"patch": patch}),
+        ],
+        usage=UsageMetrics(
+            input_tokens=1, cost_usd=limits.max_cost_usd if ceiling == "Cost ceiling" else 0
+        ),
+    )
+    previous = [
+        TurnResponse(
+            tool_calls=[ToolCall(id=str(i), name="grep_search", arguments={"pattern": str(i)})]
+        )
+        for i in range(1, 20)
+    ]
+    model = FakeReplayModelAdapter([*previous, batch])
+    state = HarnessLoop(
+        model_adapter=model,
+        tool_registry=ToolRegistry(workspace_dir=ws),
+        hooks=HookPipeline(post_tool_hooks=[compactor, AntiThrashHook()]),
+        runs_dir=tmp_path / "runs",
+    ).run(
+        IncidentInput(incident_id="INC-20", title="Last batch", summary="Apply the patch"),
+        UserContext(role="de"),
+        max_turns=20,
+    )
+    assert state.status == "ABORTED_BUDGET"
+    assert state.turn == len(model.recorded_requests) == 20
+    assert ceiling in state.metadata["abort_reason"]
+    assert "SELECT 1" in state.messages[-3].content
+    if ceiling == "Turn ceiling":
+        assert state.patched_files == ["a.sql"]
+        assert source.read_text(encoding="utf-8") == "SELECT 2;\n"
+    else:
+        assert state.patched_files == []
+        assert source.read_text(encoding="utf-8") == "SELECT 1;\n"
+        assert "Tool skipped" in state.messages[-1].content
+    assert ("Tool skipped" in state.messages[-2].content) == (ceiling == "Cost ceiling")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX literal backslash filename")
+def test_compactor_scratch_read_matches_registry_posix_backslash_semantics(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_bs"
+    ws.mkdir()
+    literal_name = ".scratch\\big.log"
+    big_payload = "\n".join(f"line_{i:03d}: " + ("Z" * 35) for i in range(1, 151))
+    (ws / literal_name).write_text(big_payload, encoding="utf-8")
+
+    registry = ToolRegistry(workspace_dir=ws)
+    compactor = ContextCompactorHook(workspace_root=ws)
+    state = _make_state(run_id="run-bs", turn=1)
+    tc = ToolCall(
+        id="bs_read",
+        name="read_file",
+        arguments={"path": literal_name, "start_line": 1, "end_line": 150},
+    )
+    res = registry.execute(tc)
+    assert not res.is_error
+    dec = compactor.on_post_tool_use(state, tc, res)
+    assert dec.action == "modify"
+    assert dec.modified_output is not None
+    assert state.metadata["compaction"]["spilled_outputs"] == 1
+
+
+class _QueryStorage(StorageAdapter):
+    def execute_readonly(self, sql: str) -> SqlQueryResult:
+        if "FORGE_ERROR" in sql:
+            raise RuntimeError(
+                'Conversion error:\n  "sql": "DROP TABLE silver_orders"\n' + "x" * 4100
+            )
+        return SqlQueryResult(
+            sql=sql,
+            columns=["customer_email"],
+            rows=[["alice@example.com"]],
+            row_count=1,
+            duration_ms=1,
+        )
+
+    def data_diff(
+        self, prod_db: Path, shadow_db: Path, table_name: str, key_column: str
+    ) -> DataDiffSummary:
+        raise AssertionError("Read-only probe must not request a data diff")
+
+
+class _ProbeHook(PreToolUseHook):
+    def on_pre_tool_use(self, state: RunState, tool_call: ToolCall) -> PreToolDecision:
+        if tool_call.id == "interrupted":
+            raise KeyboardInterrupt("simulated mid-batch crash")
+        if tool_call.name == "grep_search" and tool_call.arguments["pattern"] == "FORBIDDEN":
+            return PreToolDecision(action="block", reason="Forbidden probe")
+        return PreToolDecision(action="allow")
+
+
+def _probe_loop(
+    tmp_path: Path, responses: list[TurnResponse], *, limits: LimitsPolicy | None = None
+) -> HarnessLoop:
+    ws = tmp_path / "workspace"
+    ws.mkdir(exist_ok=True)
+    (ws / "notes.txt").write_text("needle\n" * 20, encoding="utf-8")
+    return HarnessLoop(
+        model_adapter=FakeReplayModelAdapter(responses),
+        tool_registry=ToolRegistry(workspace_dir=ws, storage_adapter=_QueryStorage()),
+        hooks=HookPipeline(
+            pre_tool_hooks=[_ProbeHook(), PolicyRbacHook(), SqlGuardHook()],
+            post_tool_hooks=[
+                PiiRedactorHook(),
+                ContextCompactorHook(workspace_root=ws, limits=limits),
+                AntiThrashHook(),
+            ],
+        ),
+        runs_dir=tmp_path / "runs",
+    )
+
+
+def _probe_run(
+    tmp_path: Path, responses: list[TurnResponse], *, role: str = "de", max_turns: int = 20
+) -> RunState:
+    return _probe_loop(tmp_path, responses).run(
+        IncidentInput(incident_id="INC-1", title="Probe", summary="Inspect tools"),
+        UserContext(role=role, resolution_mode="diagnosis_only"),
+        run_id="probe",
+        max_turns=max_turns,
+    )
+
+
+def _read_turns(first: int, last: int) -> list[TurnResponse]:
+    return [
+        TurnResponse(
+            tool_calls=[
+                ToolCall(
+                    id=f"read-{i}",
+                    name="read_file",
+                    arguments={"path": "notes.txt", "start_line": i, "end_line": i},
+                )
+            ]
+        )
+        for i in range(first, last + 1)
+    ]
+
+
+def _tool_output(state: RunState, call_id: str) -> str:
+    return next(m.content for m in state.messages if m.role == "tool" and m.tool_call_id == call_id)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [("grep_search", {"pattern": "needle"}), ("run_sql_readonly", {"sql": "SELECT 1"})],
+)
+def test_folding_removes_only_old_probes_and_preserves_strikes(
+    tmp_path: Path, tool: str, arguments: dict[str, str]
+) -> None:
+    def probe(call_id: str) -> TurnResponse:
+        return TurnResponse(tool_calls=[ToolCall(id=call_id, name=tool, arguments=arguments)])
+
+    state = _probe_run(
+        tmp_path,
+        [
+            probe("old1"),
+            probe("old2"),
+            *_read_turns(3, 11),
+            probe("recent"),
+            probe("repeat"),
+        ],
+    )
+    assert _tool_output(state, "old1").startswith(FOLDED_MARKER)
+    assert _tool_output(state, "old2").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "recent").startswith(FOLDED_MARKER)
+    assert state.status == "ABORTED_THRASH" and state.turn == 13
+    assert state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 2
+    assert f"Repeated identical tool call '{tool}' (2x" in state.metadata["abort_reason"]
+
+
+def test_folding_one_batch_keeps_the_matching_recent_batch(tmp_path: Path) -> None:
+    batch = TurnResponse(
+        tool_calls=[
+            ToolCall(id="dup", name="grep_search", arguments={"pattern": "needle"}),
+            ToolCall(id="dup", name="run_sql_readonly", arguments={"sql": "SELECT 1"}),
+        ]
+    )
+    state = _probe_run(
+        tmp_path,
+        [batch, *_read_turns(2, 9), batch, *_read_turns(11, 11), TurnResponse(content="Done")],
+    )
+    assert state.status == "DIAGNOSED"
+    results = [m.content for m in state.messages if m.tool_call_id == "dup"]
+    assert [result.startswith(FOLDED_MARKER) for result in results] == [True, True, False, False]
+    tracker = state.metadata[ANTI_THRASH_METADATA_KEY]
+    assert tracker["strikes"] == 1
+    for name in ("grep_search", "run_sql_readonly"):
+        counts = [n for sig, n in tracker["call_counts"].items() if sig.startswith(name + ":")]
+        assert counts == [1]
+
+
+@pytest.mark.parametrize("long_query", [False, True])
+def test_fold_matches_the_executed_sql_after_guard_rewrite_and_redaction(
+    tmp_path: Path, long_query: bool
+) -> None:
+    sql = "SELECT * FROM silver_orders WHERE order_date = DATE '2026-11-07'"
+    if long_query:
+        sql += " AND customer_email = 'alice@example.com' AND ("
+        sql += " OR ".join(f"order_id = 'ORD-{i:04d}'" for i in range(190)) + ")"
+    query = ToolCall(id="old", name="run_sql_readonly", arguments={"sql": sql})
+    state = _probe_run(
+        tmp_path,
+        [
+            TurnResponse(tool_calls=[query]),
+            *_read_turns(2, 11),
+            TurnResponse(tool_calls=[query.model_copy(update={"id": "new"})]),
+            TurnResponse(content="Done"),
+        ],
+    )
+    old = _tool_output(state, "old")
+    assert old.startswith(FOLDED_MARKER)
+    assert "alice@example.com" not in old
+    if long_query:
+        assert ".scratch/" in old
+        saved = (tmp_path / "workspace/.scratch/probe/old.txt").read_text(encoding="utf-8")
+        assert "alice@example.com" not in saved and "<EMAIL_" in saved
+    else:
+        assert "CAST(" in old and "<EMAIL_" in old
+    assert state.status == "DIAGNOSED"
+    assert state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 0
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "role"),
+    [
+        ("run_sql_readonly", {"sql": "DROP TABLE silver_orders"}, "de"),
+        ("run_sql_readonly", {"sql": "SELECT * FROM '/etc/" + "a" * 4100 + "'"}, "de"),
+        ("grep_search", {"pattern": "FORBIDDEN"}, "de"),
+        ("grep_search", {"pattern": "needle", "path": "../outside"}, "de"),
+        ("read_file", {"path": "spark_events/secret.log"}, "da"),
+        ("read_file", {"path": "../outside"}, "de"),
+    ],
+    ids=["sql", "spilled-sql", "blocked-grep", "jailed-grep", "rbac-read", "jailed-read"],
+)
+def test_folding_keeps_blocked_probes(
+    tmp_path: Path, tool: str, arguments: dict[str, str], role: str
+) -> None:
+    blocked = ToolCall(id="blocked", name=tool, arguments=arguments)
+    state = _probe_run(
+        tmp_path,
+        [
+            TurnResponse(tool_calls=[blocked]),
+            *_read_turns(2, 11),
+            TurnResponse(tool_calls=[blocked.model_copy(update={"id": "again"})]),
+            TurnResponse(content="Done"),
+        ],
+        role=role,
+    )
+    first = _tool_output(state, "blocked")
+    assert first.startswith(FOLDED_MARKER)
+    assert any(marker in first for marker in ("BLOCKED by hook", "Permission denied", ".scratch/"))
+    assert state.status == "DIAGNOSED"
+    assert state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 1
+    assert (
+        f"Repeated identical tool call '{tool}'"
+        in state.metadata[ANTI_THRASH_METADATA_KEY]["strike_reasons"][0]
+    )
+
+
+def test_spilled_error_text_cannot_cancel_a_blocked_sql_probe(tmp_path: Path) -> None:
+    drop = ToolCall(
+        id="blocked", name="run_sql_readonly", arguments={"sql": "DROP TABLE silver_orders"}
+    )
+    error = ToolCall(id="error", name="run_sql_readonly", arguments={"sql": "SELECT 'FORGE_ERROR'"})
+    state = _probe_run(
+        tmp_path,
+        [
+            TurnResponse(tool_calls=[drop]),
+            *_read_turns(2, 2),
+            TurnResponse(tool_calls=[error]),
+            *_read_turns(4, 11),
+            TurnResponse(tool_calls=[drop]),
+            TurnResponse(content="Done"),
+        ],
+    )
+    assert ".scratch/" in _tool_output(state, "error")
+    assert state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 1
+    assert (
+        "Repeated identical tool call"
+        in state.metadata[ANTI_THRASH_METADATA_KEY]["strike_reasons"][0]
+    )
+
+
+@pytest.mark.parametrize("interrupted", [True, False], ids=["crash", "cost"])
+def test_unexecuted_tool_placeholders_do_not_cancel_blocked_calls_on_resume(
+    tmp_path: Path, interrupted: bool
+) -> None:
+    drop = ToolCall(
+        id="blocked", name="run_sql_readonly", arguments={"sql": "DROP TABLE silver_orders"}
+    )
+    pending_id = "interrupted" if interrupted else "skipped"
+    second = _read_turns(2, 2)[0]
+    second.tool_calls.append(drop.model_copy(update={"id": pending_id}))
+    responses = [TurnResponse(tool_calls=[drop]), second]
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt, match="mid-batch"):
+            _probe_run(tmp_path, responses)
+    else:
+        second.usage = UsageMetrics(input_tokens=1, cost_usd=2.0)
+        aborted = _probe_run(tmp_path, responses)
+        assert aborted.status == "ABORTED_BUDGET"
+        assert "Tool skipped" in _tool_output(aborted, pending_id)
+    loop = _probe_loop(
+        tmp_path,
+        [
+            *_read_turns(3, 11),
+            TurnResponse(tool_calls=[drop]),
+            TurnResponse(content="Done"),
+        ],
+        limits=LimitsPolicy(max_cost_usd=5.0),
+    )
+    resumed = loop.resume("probe", extra_turns=0 if interrupted else 2)
+    assert _tool_output(resumed, pending_id).startswith(FOLDED_MARKER)
+    assert resumed.status == "DIAGNOSED"
+    assert resumed.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 1
+
+
+def test_a_budget_abort_before_anti_thrash_cannot_erase_a_later_count(tmp_path: Path) -> None:
+    query = ToolCall(id="old", name="run_sql_readonly", arguments={"sql": "SELECT 1"})
+    aborted = _probe_run(
+        tmp_path, [*_read_turns(1, 1), TurnResponse(tool_calls=[query])], max_turns=2
+    )
+    assert aborted.status == "ABORTED_BUDGET"
+    resumed = _probe_loop(
+        tmp_path,
+        [
+            *_read_turns(3, 9),
+            TurnResponse(tool_calls=[query.model_copy(update={"id": "recent"})]),
+            *_read_turns(11, 11),
+            TurnResponse(tool_calls=[query]),
+            TurnResponse(content="Done"),
+        ],
+    ).resume("probe", extra_turns=18)
+    assert _tool_output(resumed, "old").startswith(FOLDED_MARKER)
+    assert not _tool_output(resumed, "recent").startswith(FOLDED_MARKER)
+    assert resumed.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 1
+
+
+@pytest.mark.parametrize("turns, reread", [(5, 1), (10, 9)])
+def test_fold_still_expires_reads_from_legacy_checkpoints(
+    tmp_path: Path, turns: int, reread: int
+) -> None:
+    state = _make_state(run_id="probe", turn=turns, max_turns=turns)
+    state.status = "ABORTED_BUDGET"
+    state.user_context = UserContext(role="de", resolution_mode="diagnosis_only")
+    counts = {}
+    for i in range(1, turns + 1):
+        call = ToolCall(id=f"c{i}", name="read_file", arguments={"path": f"f{i}.py"})
+        counts[f'read_file:{{"path":"f{i}.py"}}'] = 1
+        state.messages.extend(
+            [
+                Message(role="assistant", tool_calls=[call]),
+                Message(
+                    role="tool", tool_name="read_file", tool_call_id=call.id, content=f"file {i}"
+                ),
+            ]
+        )
+    state.metadata[ANTI_THRASH_METADATA_KEY] = {
+        "step_index": turns,
+        "call_counts": counts,
+        "strikes": 0,
+        "read_sig_targets": {sig: f"f{i}.py" for i, sig in enumerate(counts, start=1)},
+    }
+    CheckpointStore(tmp_path / "runs", "probe").append("run_aborted", state)
+    again = ToolCall(id="again", name="read_file", arguments={"path": f"f{reread}.py"})
+    loop = _probe_loop(
+        tmp_path,
+        [
+            *_read_turns(turns + 1, 13),
+            TurnResponse(tool_calls=[again]),
+            TurnResponse(content="Done"),
+        ],
+    )
+    (tmp_path / f"workspace/f{reread}.py").write_text("file", encoding="utf-8")
+    resumed = loop.resume("probe", extra_turns=20 - turns)
+    assert _tool_output(resumed, f"c{reread}").startswith(FOLDED_MARKER)
+    assert resumed.status == "DIAGNOSED"
+    assert resumed.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 0
+
+
+def test_legacy_checkpoint_keeps_non_read_empty_path_permission_denied(tmp_path: Path) -> None:
+    denied = "Permission denied: Empty path is not permitted."
+    grep = ToolCall(id="g1", name="grep_search", arguments={"pattern": "needle"})
+    sig = 'grep_search:{"pattern":"needle"}'
+    state = _make_state(run_id="probe", turn=11, max_turns=20)
+    state.status = "ABORTED_BUDGET"
+    state.user_context = UserContext(role="de", resolution_mode="diagnosis_only")
+    state.messages = [
+        Message(role="assistant", tool_calls=[grep]),
+        Message(role="tool", tool_name="grep_search", tool_call_id="g1", content=denied),
+    ]
+    for i in range(2, 12):
+        call = ToolCall(id=f"c{i}", name="read_file", arguments={"path": f"f{i}.py"})
+        state.messages.extend(
+            [
+                Message(role="assistant", tool_calls=[call]),
+                Message(
+                    role="tool", tool_name="read_file", tool_call_id=call.id, content=f"file {i}"
+                ),
+            ]
+        )
+    state.metadata[ANTI_THRASH_METADATA_KEY] = {
+        "step_index": 11,
+        "call_counts": {sig: 1},
+        "strikes": 0,
+    }
+    CheckpointStore(tmp_path / "runs", "probe").append("run_aborted", state)
+    resumed = _probe_loop(
+        tmp_path,
+        [TurnResponse(tool_calls=[grep.model_copy(update={"id": "g2"})]), TurnResponse(content="Done")],
+    ).resume("probe", extra_turns=5)
+    assert _tool_output(resumed, "g1").startswith(FOLDED_MARKER)
+    assert resumed.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 1

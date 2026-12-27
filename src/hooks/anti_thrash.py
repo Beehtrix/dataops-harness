@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -12,6 +12,8 @@ from src.core.policy import AntiThrashPolicy, PoliciesConfig, load_policies
 from src.hooks.base import PostToolDecision, PostToolUseHook
 
 ANTI_THRASH_METADATA_KEY = "anti_thrash"
+_FOLDABLE_TOOLS = frozenset({"read_file", "grep_search", "run_sql_readonly"})
+_EMPTY_PATH_READ_DENIED = "Permission denied: Empty path is not permitted."
 
 
 def _normalize_path(raw: str) -> str:
@@ -130,35 +132,50 @@ def pair_tool_calls_with_results(
     return paired
 
 
-def invalidate_read_signatures(state: RunState, tool_calls: Sequence[ToolCall]) -> None:
-    """Decrement repeat-call counts for folded `read_file` calls while preserving `strikes`."""
-    raw = state.metadata.get(ANTI_THRASH_METADATA_KEY)
-    if not isinstance(raw, dict) or not tool_calls:
-        return
-    call_counts = raw.get("call_counts")
-    read_sig_targets = raw.get("read_sig_targets")
-    if not isinstance(call_counts, dict):
-        return
-    changed = False
-    for tc in tool_calls:
-        if tc.name != "read_file":
+def _is_empty_path_read_denial(call: ToolCall, content: str) -> bool:
+    return (
+        call.name == "read_file"
+        and not str(call.arguments.get("path") or "").strip()
+        and content == _EMPTY_PATH_READ_DENIED
+    )
+
+
+def _legacy_foldable_calls(
+    messages: Sequence[Message], call_counts: dict[str, int]
+) -> dict[int, str]:
+    foldable: dict[int, str] = {}
+    patched: set[str] = set()
+    for call, index, msg in reversed(pair_tool_calls_with_results(messages)):
+        if index is None or msg is None or (msg.tool_name and msg.tool_name != call.name):
             continue
-        sig = _normalize_tool_signature(tc)
-        if sig not in call_counts:
-            if isinstance(read_sig_targets, dict) and sig in read_sig_targets:
-                read_sig_targets.pop(sig, None)
-                changed = True
+        content = msg.content
+        if content.startswith("[Output spilled:"):
+            content = content.partition("--- HEAD ---\n")[2]
+        if content.startswith(
+            (
+                "BLOCKED by hook:",
+                "Tool execution interrupted before checkpoint completion.",
+                "Tool skipped: Run aborted by hook.",
+            )
+        ):
             continue
-        new_count = int(call_counts[sig]) - 1
-        if new_count <= 0:
-            call_counts.pop(sig, None)
-            if isinstance(read_sig_targets, dict):
-                read_sig_targets.pop(sig, None)
-        else:
-            call_counts[sig] = new_count
-        changed = True
-    if changed:
-        state.metadata[ANTI_THRASH_METADATA_KEY] = raw
+        if content.startswith("Permission denied:") and not _is_empty_path_read_denial(
+            call, content
+        ):
+            continue
+        if call.name == "apply_patch":
+            result = ToolResult(tool_call_id=call.id, name=call.name, output=content)
+            patched.update(_extract_patch_targets(call, result))
+        elif call.name in _FOLDABLE_TOOLS:
+            if (
+                call.name == "read_file"
+                and _normalize_path(str(call.arguments.get("path") or "")) in patched
+            ):
+                continue
+            sig = _normalize_tool_signature(call)
+            if sig in call_counts:
+                foldable[index] = sig
+    return foldable
 
 
 class AntiThrashState(BaseModel):
@@ -170,11 +187,42 @@ class AntiThrashState(BaseModel):
     last_error_strike_assistant_idx: int | None = None
     call_counts: dict[str, int] = Field(default_factory=dict)
     read_sig_targets: dict[str, str] = Field(default_factory=dict)
+    foldable_calls: dict[int, str] = Field(default_factory=dict)
     consecutive_errors: int = 0
     last_error_output: str = ""
     identical_error_streak: int = 0
     recent_file_edits: list[dict[str, Any]] = Field(default_factory=list)
     strike_reasons: list[str] = Field(default_factory=list)
+
+    @classmethod
+    def load(cls, state: RunState) -> AntiThrashState:
+        raw = state.metadata.get(ANTI_THRASH_METADATA_KEY)
+        if not isinstance(raw, dict):
+            return cls()
+        tracker = cls.model_validate(raw)
+        if "foldable_calls" not in raw and tracker.call_counts:
+            tracker.foldable_calls = _legacy_foldable_calls(state.messages, tracker.call_counts)
+        return tracker
+
+    def save(self, state: RunState) -> None:
+        state.metadata[ANTI_THRASH_METADATA_KEY] = self.model_dump(mode="json")
+
+
+def invalidate_folded_signatures(state: RunState, message_indices: Iterable[int]) -> None:
+    """Retire counted results at `state.messages` indices without changing strikes or streaks."""
+    if ANTI_THRASH_METADATA_KEY not in state.metadata:
+        return
+    tracker = AntiThrashState.load(state)
+    for index in message_indices:
+        sig = tracker.foldable_calls.pop(index, None)
+        if sig is None:
+            continue
+        if tracker.call_counts.get(sig, 0) <= 1:
+            tracker.call_counts.pop(sig, None)
+            tracker.read_sig_targets.pop(sig, None)
+        else:
+            tracker.call_counts[sig] -= 1
+    tracker.save(state)
 
 
 class AntiThrashHook(PostToolUseHook):
@@ -194,19 +242,14 @@ class AntiThrashHook(PostToolUseHook):
             self.policy = load_policies().anti_thrash
         self.recent_edit_window = max(recent_edit_window, 1)
 
-    def _load_tracker(self, state: RunState) -> AntiThrashState:
-        raw = state.metadata.get(ANTI_THRASH_METADATA_KEY)
-        if isinstance(raw, dict):
-            return AntiThrashState.model_validate(raw)
-        return AntiThrashState()
-
-    def _save_tracker(self, state: RunState, tracker: AntiThrashState) -> None:
-        state.metadata[ANTI_THRASH_METADATA_KEY] = tracker.model_dump(mode="json")
-
     def _check_repeated_call(
-        self, tracker: AntiThrashState, tool_call: ToolCall
+        self, tracker: AntiThrashState, tool_call: ToolCall, result: ToolResult, result_index: int
     ) -> str | None:
         sig = _normalize_tool_signature(tool_call)
+        if tool_call.name in _FOLDABLE_TOOLS and (
+            not result.blocked or _is_empty_path_read_denial(tool_call, result.output)
+        ):
+            tracker.foldable_calls[result_index] = sig
         count = tracker.call_counts.get(sig, 0) + 1
         tracker.call_counts[sig] = count
 
@@ -289,14 +332,16 @@ class AntiThrashHook(PostToolUseHook):
         self, tracker: AntiThrashState, targets: list[str]
     ) -> None:
         target_set = set(targets)
-        stale_sigs = [
-            sig
-            for sig, read_path in tracker.read_sig_targets.items()
-            if read_path in target_set
-        ]
+        stale_sigs = {
+            sig for sig, path in tracker.read_sig_targets.items() if path in target_set
+        }
         for sig in stale_sigs:
             tracker.call_counts.pop(sig, None)
             tracker.read_sig_targets.pop(sig, None)
+        if stale_sigs:
+            tracker.foldable_calls = {
+                idx: sig for idx, sig in tracker.foldable_calls.items() if sig not in stale_sigs
+            }
 
     def _build_nudge_message(self, strike: int, reasons: list[str]) -> Message:
         joined = "; ".join(reasons)
@@ -317,14 +362,14 @@ class AntiThrashHook(PostToolUseHook):
         self, state: RunState, tool_call: ToolCall, result: ToolResult
     ) -> PostToolDecision:
         """Track thrashing signals and enforce the two-strike circuit breaker."""
-        tracker = self._load_tracker(state)
+        tracker = AntiThrashState.load(state)
         tracker.step_index += 1
         assistant_idx = _current_assistant_index(state)
         same_turn_struck = (
             assistant_idx is not None and tracker.last_strike_assistant_idx == assistant_idx
         )
 
-        repeat_reason = self._check_repeated_call(tracker, tool_call)
+        repeat_reason = self._check_repeated_call(tracker, tool_call, result, len(state.messages))
         error_reason = self._check_error_stagnation(tracker, result)
         oscillation_reason = self._check_file_oscillation(tracker, tool_call, result)
         signals = [repeat_reason, error_reason, oscillation_reason]
@@ -336,11 +381,11 @@ class AntiThrashHook(PostToolUseHook):
                 tracker.consecutive_errors = 0
                 tracker.last_error_output = ""
                 tracker.identical_error_streak = 0
-            self._save_tracker(state, tracker)
+            tracker.save(state)
             return PostToolDecision(action="allow")
 
         if not reasons:
-            self._save_tracker(state, tracker)
+            tracker.save(state)
             return PostToolDecision(action="allow")
 
         if error_reason is not None:
@@ -353,7 +398,7 @@ class AntiThrashHook(PostToolUseHook):
         tracker.last_strike_assistant_idx = assistant_idx
         summary = "; ".join(reasons)
         tracker.strike_reasons.append(summary)
-        self._save_tracker(state, tracker)
+        tracker.save(state)
 
         if tracker.strikes >= self.policy.strikes_before_abort:
             return PostToolDecision(

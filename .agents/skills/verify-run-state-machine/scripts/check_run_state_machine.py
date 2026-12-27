@@ -60,7 +60,7 @@ from src.core.shadow_verifier import DefaultIntegrityOracle, ShadowOverlayVerifi
 from src.core.worktree import RunWorktreeManager
 from src.hooks.anti_thrash import ANTI_THRASH_METADATA_KEY, AntiThrashHook
 from src.hooks.base import HookPipeline
-from src.hooks.compactor import ContextCompactorHook
+from src.hooks.compactor import FOLDED_MARKER, ContextCompactorHook
 from src.hooks.stop_gate import StopGateHook
 from src.tools.registry import ToolRegistry
 
@@ -1731,23 +1731,26 @@ def run_live_code_conformance() -> dict[str, Any]:
                                 ToolCall(
                                     id="crash-read",
                                     name="read_file",
-                                    arguments={"path": "dbt_project/models/marts/fct_daily_gmv.sql"},
-                                )
-                            ]
-                        ),
-                        TurnResponse(
-                            tool_calls=[
+                                    arguments={
+                                        "path": "dbt_project/models/marts/fct_daily_gmv.sql"
+                                    },
+                                ),
                                 ToolCall(
                                     id="crash-read-2",
                                     name="read_file",
                                     arguments={"path": "dbt_project/models/marts/dim_user_ltv.sql"},
-                                )
+                                ),
                             ]
                         ),
                     ]
                 ),
                 tool_registry=ToolRegistry(crash_wt),
-                hooks=HookPipeline(stop_hooks=[crash_stop]),
+                hooks=HookPipeline(
+                    post_tool_hooks=[
+                        ContextCompactorHook(workspace_root=crash_wt, policies=policies)
+                    ],
+                    stop_hooks=[crash_stop],
+                ),
                 runs_dir=runs_dir,
                 policies=policies,
             )
@@ -1762,6 +1765,13 @@ def run_live_code_conformance() -> dict[str, Any]:
                 and aborted_crash.max_turns == 1
                 and aborted_crash.rejection_count == 0
             ), "Crash simulation setup failed to preserve turn=1/max_turns=1."
+
+            assert aborted_crash.status == "ABORTED_BUDGET"
+            assert [
+                msg.tool_call_id
+                for msg in aborted_crash.messages
+                if msg.role == "tool" and msg.content.startswith("# dbt_project/models/marts/")
+            ] == ["crash-read", "crash-read-2"], "Turn ceiling cut the last tool batch short."
 
             crash_store = CheckpointStore(runs_dir, run_crash)
             reloaded = crash_store.load_latest()
@@ -2104,44 +2114,31 @@ def run_live_code_conformance() -> dict[str, Any]:
             thrash_ws = _init_mini_git_workspace(tmp / "ws_thrash")
             thrash_runs = tmp / "runs_thrash"
             repeat_n = policies.anti_thrash.repeat_call_threshold
+            fold_turn = policies.limits.compactor_fold_after_turns + 1
+            patterns = (
+                ["amount_usd"] * repeat_n
+                + [f"clean_{i}" for i in range(repeat_n, fold_turn)]
+                + ["amount_usd"] * repeat_n
+            )
             thrash_turns = [
-                *[
-                    TurnResponse(
-                        tool_calls=[
-                            ToolCall(
-                                id=f"thr-s1-{idx}",
-                                name="grep_search",
-                                arguments={"pattern": "amount_usd"},
-                            )
-                        ]
-                    )
-                    for idx in range(repeat_n)
-                ],
                 TurnResponse(
                     tool_calls=[
-                        ToolCall(
-                            id="thr-clean",
-                            name="grep_search",
-                            arguments={"pattern": "sale_date"},
-                        )
+                        ToolCall(id=f"thr-{i}", name="grep_search", arguments={"pattern": pattern})
                     ]
-                ),
-                TurnResponse(
-                    tool_calls=[
-                        ToolCall(
-                            id="thr-s2",
-                            name="grep_search",
-                            arguments={"pattern": "amount_usd"},
-                        )
-                    ]
-                ),
+                )
+                for i, pattern in enumerate(patterns)
             ]
             thrash_loop = HarnessLoop(
                 model_adapter=FakeReplayModelAdapter(thrash_turns),
                 tool_registry=ToolRegistry(
                     thrash_ws, lineage_adapter=LineageAdapter.from_workspace(thrash_ws)
                 ),
-                hooks=HookPipeline(post_tool_hooks=[AntiThrashHook(policies=policies)]),
+                hooks=HookPipeline(
+                    post_tool_hooks=[
+                        ContextCompactorHook(workspace_root=thrash_ws, policies=policies),
+                        AntiThrashHook(policies=policies),
+                    ]
+                ),
                 runs_dir=thrash_runs,
             )
             st_thrash = thrash_loop.run(
@@ -2154,6 +2151,9 @@ def run_live_code_conformance() -> dict[str, Any]:
                 run_id="formal-thrash-cumulative",
                 max_turns=policies.limits.max_turns,
             )
+            first_probe = next(m for m in st_thrash.messages if m.tool_call_id == "thr-0")
+            assert first_probe.content.startswith(FOLDED_MARKER), "First grep result never folded."
+            assert st_thrash.turn == len(thrash_turns), "Folded calls triggered an early strike."
             assert st_thrash.status == "ABORTED_THRASH", (
                 f"Expected ABORTED_THRASH across strike -> clean -> strike, got {st_thrash.status}"
             )
