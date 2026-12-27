@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -8,12 +9,7 @@ from typing import Any
 
 from src.core.context import Message, RunState, RunStatus, ToolCall, ToolResult
 from src.core.policy import LimitsPolicy, PoliciesConfig, load_policies
-from src.hooks.anti_thrash import (
-    _extract_patch_targets,
-    _normalize_path,
-    invalidate_read_signatures,
-    pair_tool_calls_with_results,
-)
+from src.hooks.anti_thrash import invalidate_folded_signatures
 from src.hooks.base import PostToolDecision, PostToolUseHook
 
 FOLDED_MARKER = "[Compacted "
@@ -95,6 +91,54 @@ def _extract_middle_error_lines(
     return "\n".join(matched)
 
 
+def _clip_single_line(text: str, limit: int) -> str:
+    line = " ".join(text.split())
+    return line if len(line) <= limit else line[: limit - 3] + "..."
+
+
+def _json_preview(content: str) -> str:
+    try:
+        data = json.loads(content)
+        if isinstance(data, dict) and ("sql" in data or "columns" in data):
+            parts = []
+            sql = data.get("sql")
+            if isinstance(sql, str) and sql.strip():
+                parts.append(f"sql={_clip_single_line(sql, 60)}")
+            rows = data.get("rows")
+            count = data.get("row_count")
+            if isinstance(count, int) and not isinstance(count, bool):
+                parts.append(f"rows={count}")
+            elif isinstance(rows, list):
+                parts.append(f"rows={len(rows)}")
+            columns = data.get("columns")
+            if isinstance(columns, list) and columns:
+                parts.append("cols=" + ",".join(map(str, columns[:5])))
+            if isinstance(rows, list) and rows:
+                sample = json.dumps(rows[0], ensure_ascii=False, separators=(",", ":"))
+                parts.append(f"sample={_clip_single_line(sample, 40)}")
+            if parts:
+                return _clip_single_line("; ".join(parts), 140)
+
+        if isinstance(data, dict) and "root" in data:
+            parts = [f"root={data['root']}"]
+            if data.get("direction"):
+                parts.append(f"dir={data['direction']}")
+            nodes = data.get("nodes")
+            if isinstance(nodes, dict):
+                parts.append(f"nodes={len(nodes)}")
+            edges = data.get("edges")
+            if isinstance(edges, list):
+                parts.append(f"edges={len(edges)}")
+            if isinstance(nodes, dict) and nodes:
+                parts.append(",".join(list(nodes)[:5]))
+            return _clip_single_line("; ".join(parts), 140)
+
+        compact = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        return _clip_single_line(compact, 100)
+    except (ValueError, RecursionError):
+        return _clip_single_line(content, 80)
+
+
 def _fold_tool_message(msg: Message) -> str:
     """Produce a concise deterministic one-line summary for an older tool message."""
     tool_label = msg.tool_name or "tool"
@@ -104,10 +148,13 @@ def _fold_tool_message(msg: Message) -> str:
         return f"{FOLDED_MARKER}{tool_label}] {first_line}"
 
     lines = content.splitlines()
-    first_non_empty = next((ln.strip() for ln in lines if ln.strip()), "(empty)")
-    preview = " ".join(first_non_empty.split())
-    if len(preview) > 80:
-        preview = f"{preview[:77]}..."
+    if tool_label in {"run_sql_readonly", "query_lineage"} and content.lstrip().startswith(
+        ("{", "[")
+    ):
+        preview = _json_preview(content)
+    else:
+        first_non_empty = next((ln.strip() for ln in lines if ln.strip()), "(empty)")
+        preview = _clip_single_line(first_non_empty, 80)
     return f"{FOLDED_MARKER}{tool_label} | {len(lines)}L, {len(content)}C] {preview}"
 
 
@@ -160,6 +207,11 @@ class ContextCompactorHook(PostToolUseHook):
             return None
 
         scratch_root = (self.workspace_root / ".scratch").resolve()
+        if tool_call.name == "read_file" and not result.is_error:
+            path = str(tool_call.arguments.get("path") or "").strip()
+            if (self.workspace_root / path).resolve().is_relative_to(scratch_root):
+                return None
+
         safe_run_id = _sanitize_segment(state.run_id, "run")
         safe_call_id = _sanitize_segment(tool_call.id, "call")
         spill_path = (scratch_root / safe_run_id / f"{safe_call_id}.txt").resolve()
@@ -299,46 +351,13 @@ class ContextCompactorHook(PostToolUseHook):
         if not to_fold:
             return
 
-        paired_all = pair_tool_calls_with_results(state.messages)
-        last_patch_idx_by_path: dict[str, int] = {}
-        for tc, tool_msg_idx, tool_msg in paired_all:
-            if (
-                tc.name != "apply_patch"
-                or tool_msg_idx is None
-                or tool_msg is None
-                or "blocked by hook" in tool_msg.content.lower()
-            ):
-                continue
-            for path in _extract_patch_targets(
-                tc,
-                ToolResult(tool_call_id=tc.id, name=tc.name, output=tool_msg.content),
-            ):
-                last_patch_idx_by_path[path] = max(
-                    last_patch_idx_by_path.get(path, -1), tool_msg_idx
-                )
-
-        folded_read_calls: list[ToolCall] = []
-        for tc, tool_msg_idx, tool_msg in paired_all:
-            if (
-                tool_msg_idx not in to_fold
-                or tc.name != "read_file"
-                or tool_msg is None
-                or (tool_msg.tool_name and tool_msg.tool_name != "read_file")
-            ):
-                continue
-            read_path = _normalize_path(str(tc.arguments.get("path") or ""))
-            if read_path and tool_msg_idx < last_patch_idx_by_path.get(read_path, -1):
-                continue
-            folded_read_calls.append(tc)
+        invalidate_folded_signatures(state, to_fold)
         chars_saved = 0
         for msg in to_fold.values():
             orig_len = len(msg.content)
             msg.content = _fold_tool_message(msg)
             chars_saved += max(orig_len - len(msg.content), 0)
         newly_folded = len(to_fold)
-
-        if folded_read_calls:
-            invalidate_read_signatures(state, folded_read_calls)
 
         meta = state.metadata.setdefault("compaction", {})
         meta["fold_runs"] = int(meta.get("fold_runs", 0)) + 1
@@ -388,7 +407,7 @@ class ContextCompactorHook(PostToolUseHook):
         state.metadata["paused_seconds"] = float(state.metadata.get("paused_seconds", 0.0) or 0.0) + delta
 
     def check_turn_budget(self, state: RunState) -> str:
-        """Enforce cost and active wall-clock ceilings even on non-tool turns."""
+        """Return an abort reason when cost or active wall-clock limits are reached, else ''."""
         now = self._current_utc()
         started_at = self._ensure_started_at(state, now)
         elapsed_seconds = self._active_elapsed_seconds(state, started_at, now)
@@ -404,25 +423,25 @@ class ContextCompactorHook(PostToolUseHook):
             )
         return ""
 
-    def _check_hard_ceilings(self, state: RunState, started_at: datetime, now: datetime) -> str:
+    @staticmethod
+    def _has_remaining_batch_tools(state: RunState) -> bool:
+        """Return True when the current tool batch has calls left after this pre-append result."""
+        for position, msg in enumerate(reversed(state.messages), start=1):
+            if msg.role != "tool":
+                return msg.role == "assistant" and position < len(msg.tool_calls)
+        return False
+
+    def _check_hard_ceilings(self, state: RunState) -> str:
+        budget_reason = self.check_turn_budget(state)
+        if budget_reason:
+            return budget_reason
         effective_max_turns = self._effective_max_turns(state)
+        if state.turn == effective_max_turns and self._has_remaining_batch_tools(state):
+            return ""
         if state.turn >= effective_max_turns:
             return (
                 f"Turn ceiling reached ({state.turn}/{effective_max_turns} "
                 f"with rejection_count={state.rejection_count})."
-            )
-
-        elapsed_seconds = self._active_elapsed_seconds(state, started_at, now)
-        if elapsed_seconds >= self.limits.max_wall_clock_seconds:
-            return (
-                f"Wall-clock budget exceeded ({elapsed_seconds:.1f}s >= "
-                f"{self.limits.max_wall_clock_seconds}s)."
-            )
-
-        if state.usage.cost_usd >= self.limits.max_cost_usd:
-            return (
-                f"Cost ceiling reached (${state.usage.cost_usd:.4f} >= "
-                f"${self.limits.max_cost_usd:.4f})."
             )
         return ""
 
@@ -430,12 +449,9 @@ class ContextCompactorHook(PostToolUseHook):
         self, state: RunState, tool_call: ToolCall, result: ToolResult
     ) -> PostToolDecision:
         """Spill large outputs, compact older tool messages, and enforce hard ceilings."""
-        now = self._current_utc()
-        started_at = self._ensure_started_at(state, now)
-
+        abort_reason = self._check_hard_ceilings(state)
         modified_output = self._spill_large_output(state, tool_call, result)
         self._fold_older_tool_messages(state)
-        abort_reason = self._check_hard_ceilings(state, started_at, now)
 
         abort_status: RunStatus | None = "ABORTED_BUDGET" if abort_reason else None
         if modified_output is not None:
