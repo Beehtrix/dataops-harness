@@ -437,6 +437,63 @@ def test_anti_thrash_allows_reread_after_failed_apply_patch() -> None:
     assert state.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 0
 
 
+def test_anti_thrash_failed_apply_patch_does_not_count_toward_file_oscillation() -> None:
+    hook = AntiThrashHook(policy=AntiThrashPolicy())
+    state = _make_state()
+    target = "dbt_project/models/staging/stg_exchange_rates.sql"
+
+    for idx in (1, 2, 3):
+        tc = ToolCall(
+            id=f"fail-{idx}",
+            name="apply_patch",
+            arguments={
+                "patch": f"--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-old{idx}\n+new{idx}\n"
+            },
+        )
+        res = ToolResult(
+            tool_call_id=f"fail-{idx}",
+            name="apply_patch",
+            output=f"git apply --check failed:\nerror: corrupt patch at line {idx + 10}",
+            is_error=True,
+            blocked=False,
+        )
+        dec = hook.on_post_tool_use(state, tc, res)
+        assert dec.abort_status is None
+        assert not dec.injected_messages
+        read_dec = hook.on_post_tool_use(
+            state,
+            ToolCall(id=f"r-{idx}", name="read_file", arguments={"path": target}),
+            ToolResult(tool_call_id=f"r-{idx}", name="read_file", output="SELECT 1"),
+        )
+        assert read_dec.abort_status is None
+        assert not read_dec.injected_messages
+    assert state.metadata[ANTI_THRASH_METADATA_KEY]["recent_file_edits"] == []
+
+    for edit_idx in (1, 2, 3):
+        tc = ToolCall(
+            id=f"ok-{edit_idx}",
+            name="apply_patch",
+            arguments={
+                "patch": f"--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-v{edit_idx - 1}\n+v{edit_idx}\n"
+            },
+        )
+        res = ToolResult(
+            tool_call_id=f"ok-{edit_idx}",
+            name="apply_patch",
+            output=f"Applied patch to: {target}",
+            metadata={"patched_files": [target]},
+        )
+        dec = hook.on_post_tool_use(state, tc, res)
+        if edit_idx < 3:
+            assert dec.abort_status is None
+            assert not dec.injected_messages
+            assert len(state.metadata[ANTI_THRASH_METADATA_KEY]["recent_file_edits"]) == edit_idx
+        else:
+            assert dec.abort_status is None
+            assert len(dec.injected_messages) == 1
+            assert f"File edit oscillation in recent steps for {target} (3x)" in dec.injected_messages[0].content
+
+
 def test_e2e_harness_loop_compactor_spill_prefix_cache_and_wire_adapters(
     tmp_path: Path,
 ) -> None:
