@@ -18,7 +18,11 @@ from src.adapters.model_adapter import ToolDefinition
 from src.adapters.postgres_adapter import PostgresAdapter
 from src.adapters.spark_adapter import discover_java_home
 from src.core.context import ToolCall, ToolResult
-from src.core.worktree import extract_raw_patch_paths, normalize_unified_diff_headers
+from src.core.worktree import (
+    extract_raw_patch_paths,
+    format_patch_error,
+    normalize_and_recount_unified_diff,
+)
 
 ALLOWED_GIT_SUBCOMMANDS = frozenset({"log", "diff", "blame", "show"})
 _SPARK_SUBPROCESS_ENV_VARS = (
@@ -168,21 +172,6 @@ def _has_catastrophic_quantifier(pattern: str) -> bool:
     return False
 
 
-def _normalize_unified_diff_headers(patch_text: str) -> str:
-    """Ensure prefix-less diff file headers carry standard a/ and b/ prefixes outside hunks."""
-    return normalize_unified_diff_headers(patch_text)
-
-
-def extract_raw_patch_targets_safe_order(
-    registry: ToolRegistry, patch_text: str
-) -> tuple[list[str], str]:
-    """Validate original patch targets before normalization, then re-validate normalized diff."""
-    targets = registry._extract_patch_targets(patch_text)
-    normalized_patch = _normalize_unified_diff_headers(patch_text)
-    registry._extract_patch_targets(normalized_patch)
-    return targets, normalized_patch
-
-
 class ToolRegistry:
     """Registry exposing strictly the six orthogonal atomic tools (Q2 Option A)."""
 
@@ -299,7 +288,11 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="apply_patch",
-                description="Apply a unified diff patch strictly inside workspace/.",
+                description=(
+                    "Apply a standard unified diff strictly inside workspace/. "
+                    "Do not use '*** Begin Patch'. Every hunk header must include line numbers, "
+                    "e.g.:\n--- a/file.py\n+++ b/file.py\n@@ -10,3 +10,3 @@\n context\n-old\n+new"
+                ),
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -802,9 +795,20 @@ class ToolRegistry:
                 output=f"Patch exceeds maximum size of {MAX_PATCH_BYTES} bytes.",
                 is_error=True,
             )
-        targets, normalized_patch = extract_raw_patch_targets_safe_order(self, patch_text)
+        try:
+            validated = normalize_and_recount_unified_diff(
+                patch_text, validate_targets=self._extract_patch_targets
+            )
+        except ValueError as exc:
+            return ToolResult(
+                tool_call_id="",
+                name="apply_patch",
+                output=format_patch_error(patch_text, exc),
+                is_error=True,
+            )
 
-        patch_bytes = normalized_patch.encode("utf-8")
+        targets = list(validated.targets)
+        patch_bytes = validated.patch_text.encode("utf-8")
         check_proc = subprocess.run(
             ["git", "apply", "--check", "-"],
             cwd=str(self.workspace_dir),
@@ -818,7 +822,9 @@ class ToolRegistry:
             return ToolResult(
                 tool_call_id="",
                 name="apply_patch",
-                output=f"git apply --check failed:\n{check_err}",
+                output=format_patch_error(
+                    patch_text, f"git apply --check failed:\n{check_err}"
+                ),
                 is_error=True,
             )
 
