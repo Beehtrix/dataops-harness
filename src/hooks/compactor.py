@@ -272,11 +272,18 @@ def _select_pinned_read_indices(
     patched_before: Mapping[str, int] | None = None,
     pending_chars: int = 0,
 ) -> set[int]:
-    if max_files <= 0 or max_chars <= 0:
+    if max_files <= 0 or max_chars <= 0 or max_total_chars <= 0:
         return set()
-    if sum(len(msg.content) for msg in messages) + max(pending_chars, 0) > max_total_chars:
-        return set()
-
+    projected_base_chars = max(pending_chars, 0)
+    for idx, msg in enumerate(messages):
+        if (
+            prefix_end <= idx < recent_start
+            and msg.role == "tool"
+            and not msg.content.startswith(FOLDED_MARKER)
+        ):
+            projected_base_chars += len(_fold_tool_message(msg))
+        else:
+            projected_base_chars += len(msg.content)
     def _candidate_read_path(idx: int) -> str | None:
         msg = messages[idx]
         if msg.role != "tool" or msg.tool_name != "read_file" or not msg.content.strip():
@@ -304,8 +311,9 @@ def _select_pinned_read_indices(
         if norm_path:
             seen_paths.add(norm_path)
 
-    pinned: set[int] = set()
+    selected: list[tuple[int, int]] = []
     used_chars = 0
+    projected_total = projected_base_chars
     for idx in range(recent_start - 1, prefix_end - 1, -1):
         norm_path = _candidate_read_path(idx)
         if not norm_path:
@@ -320,11 +328,27 @@ def _select_pinned_read_indices(
         msg_len = len(messages[idx].content)
         if used_chars + msg_len > max_chars:
             continue
-        pinned.add(idx)
+        delta = msg_len - len(_fold_tool_message(messages[idx]))
+        selected.append((idx, delta))
         used_chars += msg_len
-        if len(pinned) >= max_files:
+        projected_total += delta
+        if len(selected) >= max_files:
             break
-    return pinned
+
+    min_achievable_total = projected_base_chars + sum(
+        delta for _, delta in selected if delta < 0
+    )
+    if min_achievable_total > max_total_chars:
+        return set()
+
+    evict_pos = len(selected) - 1
+    while evict_pos >= 0 and projected_total > max_total_chars:
+        _, delta = selected[evict_pos]
+        if delta > 0:
+            selected.pop(evict_pos)
+            projected_total -= delta
+        evict_pos -= 1
+    return {idx for idx, _ in selected}
 
 
 class ContextCompactorHook(PostToolUseHook):

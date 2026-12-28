@@ -910,6 +910,7 @@ def test_compactor_fold_invalidates_read_file_signatures_preserving_strikes(
             compactor_max_chars=4000,
             compactor_fold_after_turns=10,
             compactor_fold_budget_ratio=0.65,
+            compactor_pin_max_files=0,
         ),
         recent_turns_to_keep=2,
     )
@@ -1148,6 +1149,7 @@ def test_compactor_fold_pairs_reused_duplicate_and_empty_tool_call_ids(
         compactor_max_chars=4000,
         compactor_fold_after_turns=10,
         compactor_fold_budget_ratio=0.65,
+        compactor_pin_max_files=0,
     )
 
     def _run_case(run_id: str, responses: list[TurnResponse]) -> RunState:
@@ -2059,26 +2061,26 @@ def test_compactor_pin_caps_and_emergency_cost_ratio_force_folding(tmp_path: Pat
     compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
 
     msgs_files: list[Message] = [Message(role="user", content="Investigate")]
-    for idx in range(1, 9):
+    for idx in range(1, 13):
         msgs_files.extend(_make_turn_pair(f"f{idx}", "read_file", {"path": f"f{idx}.py"}, f"code {idx}"))
-    msgs_files.extend(_make_turn_pair("s9", "run_sql_readonly", {"sql": "SELECT 9"}, "res 9"))
-    msgs_files.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
-    st_files = _make_state(turn=11, messages=msgs_files)
+    msgs_files.extend(_make_turn_pair("s13", "run_sql_readonly", {"sql": "SELECT 13"}, "res 13"))
+    msgs_files.extend(_make_turn_pair("s14", "run_sql_readonly", {"sql": "SELECT 14"}, "res 14"))
+    st_files = _make_state(turn=14, messages=msgs_files)
     compactor.on_post_tool_use(
         st_files,
-        ToolCall(id="s10", name="run_sql_readonly", arguments={"sql": "SELECT 10"}),
-        ToolResult(tool_call_id="s10", name="run_sql_readonly", output="ok"),
+        ToolCall(id="s14", name="run_sql_readonly", arguments={"sql": "SELECT 14"}),
+        ToolResult(tool_call_id="s14", name="run_sql_readonly", output="ok"),
     )
     assert _tool_output(st_files, "f1").startswith(FOLDED_MARKER)
     assert _tool_output(st_files, "f2").startswith(FOLDED_MARKER)
-    for idx in range(3, 9):
+    for idx in range(3, 13):
         assert not _tool_output(st_files, f"f{idx}").startswith(FOLDED_MARKER)
 
     msgs_chars: list[Message] = [Message(role="user", content="Investigate")]
     msgs_chars.extend(_make_turn_pair("big1_old", "read_file", {"path": "big1.py"}, "tiny"))
-    msgs_chars.extend(_make_turn_pair("big1", "read_file", {"path": "big1.py"}, "A" * 5000))
-    msgs_chars.extend(_make_turn_pair("big2", "read_file", {"path": "big2.py"}, "B" * 5000))
-    msgs_chars.extend(_make_turn_pair("big3", "read_file", {"path": "big3.py"}, "C" * 5000))
+    msgs_chars.extend(_make_turn_pair("big1", "read_file", {"path": "big1.py"}, "A" * 7000))
+    msgs_chars.extend(_make_turn_pair("big2", "read_file", {"path": "big2.py"}, "B" * 7000))
+    msgs_chars.extend(_make_turn_pair("big3", "read_file", {"path": "big3.py"}, "C" * 7000))
     msgs_chars.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
     msgs_chars.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
     st_chars = _make_state(turn=11, messages=msgs_chars)
@@ -2103,7 +2105,7 @@ def test_compactor_pin_caps_and_emergency_cost_ratio_force_folding(tmp_path: Pat
         ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
         ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
     )
-    assert _tool_output(st_total, "r1").startswith(FOLDED_MARKER)
+    assert not _tool_output(st_total, "r1").startswith(FOLDED_MARKER)
     assert _tool_output(st_total, "huge_sql").startswith(FOLDED_MARKER)
 
     def _cost_state(cost_usd: float) -> RunState:
@@ -2574,3 +2576,133 @@ def test_compactor_mid_run_legacy_checkpoint_still_unpins_after_new_patch(tmp_pa
     )
     assert state.messages[3].content.startswith(FOLDED_MARKER)
     assert state.messages[7].content.startswith(FOLDED_MARKER)
+
+
+def test_compactor_gradually_evicts_oldest_pins_over_total_chars_cap(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="P" * 45_500)]
+    messages.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "A" * 1_000))
+    messages.extend(_make_turn_pair("r2", "read_file", {"path": "src/b.py"}, "B" * 1_000))
+    messages.extend(_make_turn_pair("r3", "read_file", {"path": "src/c.py"}, "C" * 1_000))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state = _make_state(turn=11, messages=messages)
+
+    tc = ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"})
+    res = ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok")
+    compactor.on_post_tool_use(state, tc, res)
+
+    assert _tool_output(state, "r1").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r2").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r3").startswith(FOLDED_MARKER)
+
+    first_messages = [m.model_copy(deep=True) for m in state.messages]
+    first_meta = json.loads(json.dumps(state.metadata))
+    compactor.on_post_tool_use(state, tc, res)
+    assert state.messages == first_messages
+    assert state.metadata == first_meta
+
+
+def test_compactor_evicts_all_pins_when_post_fold_base_exceeds_total_cap(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="P" * 48_001)]
+    messages.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state = _make_state(turn=11, messages=messages)
+
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r1").startswith(FOLDED_MARKER)
+
+
+def test_compactor_pin_total_chars_cap_zero_disables_pinning(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(
+        workspace_root=ws,
+        limits=LimitsPolicy(compactor_pin_total_chars_cap=0),
+        recent_turns_to_keep=2,
+    )
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "x"))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state = _make_state(turn=11, messages=messages)
+
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r1").startswith(FOLDED_MARKER)
+
+
+def test_compactor_keeps_negative_delta_short_read_at_total_cap(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    short_read = "# a (lines 1-1 of 1)\n1: x"
+    messages: list[Message] = [Message(role="user", content="P" * 47_937)]
+    messages.extend(_make_turn_pair("r_old", "read_file", {"path": "src/a.py"}, short_read))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    assert sum(len(m.content) for m in messages) == 47_974
+    state = _make_state(turn=11, messages=messages)
+
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output=""),
+    )
+
+    r_old_out = _tool_output(state, "r_old")
+    assert not r_old_out.startswith(FOLDED_MARKER)
+    assert len(r_old_out) == 25
+    total_chars = sum(len(m.content) for m in state.messages)
+    assert total_chars == 47_974
+    assert total_chars <= 48_000
+
+
+def test_compactor_eviction_skips_negative_delta_oldest_pin(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="P" * 47_832)]
+    messages.extend(_make_turn_pair("r_old", "read_file", {"path": "src/a.py"}, "x"))
+    messages.extend(_make_turn_pair("r_new", "read_file", {"path": "src/b.py"}, "B" * 1_000))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state = _make_state(turn=11, messages=messages)
+
+    tc = ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"})
+    res = ToolResult(tool_call_id="s11", name="run_sql_readonly", output="")
+    compactor.on_post_tool_use(state, tc, res)
+
+    r_old_out = _tool_output(state, "r_old")
+    assert not r_old_out.startswith(FOLDED_MARKER)
+    assert len(r_old_out) == 1
+    assert _tool_output(state, "r_new").startswith(FOLDED_MARKER)
+    total_chars = sum(len(m.content) for m in state.messages)
+    assert total_chars == 47_959
+    assert total_chars <= 48_000
+
+    first_messages = [m.model_copy(deep=True) for m in state.messages]
+    first_meta = json.loads(json.dumps(state.metadata))
+    compactor.on_post_tool_use(state, tc, res)
+    assert state.messages == first_messages
+    assert state.metadata == first_meta
