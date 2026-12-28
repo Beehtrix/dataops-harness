@@ -147,7 +147,11 @@ def test_compactor_folds_older_tool_messages_preserving_prefix_and_idempotency(
     """Older tool outputs fold while static prefix and recent turns stay byte-identical."""
     ws = tmp_path / "workspace"
     ws.mkdir()
-    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+    compactor = ContextCompactorHook(
+        workspace_root=ws,
+        limits=LimitsPolicy(compactor_pin_max_files=0),
+        recent_turns_to_keep=2,
+    )
 
     messages: list[Message] = [
         Message(role="system", content="STATIC_SYSTEM_PROMPT"),
@@ -518,6 +522,7 @@ def test_e2e_harness_loop_compactor_spill_prefix_cache_and_wire_adapters(
             compactor_max_chars=4000,
             compactor_fold_after_turns=10,
             compactor_fold_budget_ratio=0.65,
+            compactor_pin_max_files=0,
         ),
         recent_turns_to_keep=2,
     )
@@ -1784,6 +1789,7 @@ def test_fold_still_expires_reads_from_legacy_checkpoints(
             TurnResponse(tool_calls=[again]),
             TurnResponse(content="Done"),
         ],
+        limits=LimitsPolicy(compactor_pin_max_files=0),
     )
     (tmp_path / f"workspace/f{reread}.py").write_text("file", encoding="utf-8")
     resumed = loop.resume("probe", extra_turns=20 - turns)
@@ -1825,3 +1831,746 @@ def test_legacy_checkpoint_keeps_non_read_empty_path_permission_denied(tmp_path:
     ).resume("probe", extra_turns=5)
     assert _tool_output(resumed, "g1").startswith(FOLDED_MARKER)
     assert resumed.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 1
+
+
+def _make_turn_pair(call_id: str, name: str, arguments: dict[str, object], content: str) -> list[Message]:
+    tc = ToolCall(id=call_id, name=name, arguments=arguments)
+    return [
+        Message(role="assistant", tool_calls=[tc]),
+        Message(role="tool", tool_call_id=call_id, tool_name=name, content=content),
+    ]
+
+
+def test_compactor_pins_small_source_reads_while_folding_sql_and_grep(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [
+        Message(role="system", content="STATIC_SYSTEM_PROMPT"),
+        Message(role="user", content="INCIDENT_INITIAL_PROMPT"),
+    ]
+    source_body = "# models/fct_gmv.sql (lines 1-3 of 3)\n1: SELECT id, gmv\n2: FROM raw_orders\n3: WHERE status = 'paid'"
+    messages.extend(_make_turn_pair("r1", "read_file", {"path": "models/fct_gmv.sql"}, source_body))
+    messages.extend(
+        _make_turn_pair(
+            "s2",
+            "run_sql_readonly",
+            {"sql": "SELECT * FROM fct_gmv"},
+            json.dumps({"sql": "SELECT * FROM fct_gmv", "columns": ["id"], "rows": [[i] for i in range(20)]}),
+        )
+    )
+    messages.extend(
+        _make_turn_pair(
+            "g3",
+            "grep_search",
+            {"pattern": "gmv"},
+            "models/fct_gmv.sql:1: SELECT gmv\n" + ("match line\n" * 15),
+        )
+    )
+    for idx in range(4, 12):
+        messages.extend(
+            _make_turn_pair(
+                f"s{idx}",
+                "run_sql_readonly",
+                {"sql": f"SELECT {idx}"},
+                f"sql result {idx} " + ("x" * 120),
+            )
+        )
+
+    state = _make_state(turn=11, messages=messages)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r1") == source_body
+    assert _tool_output(state, "s2").startswith(FOLDED_MARKER)
+    assert _tool_output(state, "g3").startswith(FOLDED_MARKER)
+    assert _tool_output(state, "s9").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "s10").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "s11").startswith(FOLDED_MARKER)
+
+
+def test_pinned_read_file_still_triggers_anti_thrash_on_repeat(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    (ws / "models").mkdir(parents=True)
+    (ws / "models" / "a.sql").write_text("SELECT 1 AS a;\n", encoding="utf-8")
+
+    responses = [
+        TurnResponse(
+            tool_calls=[ToolCall(id="r1", name="read_file", arguments={"path": "models/a.sql"})]
+        ),
+        *[
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=f"s{idx}",
+                        name="run_sql_readonly",
+                        arguments={"sql": f"SELECT {idx}"},
+                    )
+                ]
+            )
+            for idx in range(2, 12)
+        ],
+        TurnResponse(
+            tool_calls=[ToolCall(id="r2", name="read_file", arguments={"path": "models/a.sql"})]
+        ),
+        TurnResponse(content="Done"),
+    ]
+    state = _probe_run(tmp_path, responses)
+
+    assert not _tool_output(state, "r1").startswith(FOLDED_MARKER)
+    assert _tool_output(state, "s2").startswith(FOLDED_MARKER)
+    thrash = state.metadata[ANTI_THRASH_METADATA_KEY]
+    assert thrash["strikes"] == 1
+    assert thrash["call_counts"]['read_file:{"path":"models/a.sql"}'] == 2
+
+
+def test_rereading_same_file_supersedes_and_folds_earlier_read(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(
+        _make_turn_pair(
+            "r1",
+            "read_file",
+            {"path": "models/a.sql", "start_line": 1, "end_line": 5},
+            "# models/a.sql (lines 1-5 of 20)\n1: old slice",
+        )
+    )
+    messages.extend(
+        _make_turn_pair(
+            "r2",
+            "read_file",
+            {"path": "./models/a.sql", "start_line": 1, "end_line": 20},
+            "# ./models/a.sql (lines 1-20 of 20)\n1: new slice",
+        )
+    )
+    for idx in range(3, 12):
+        messages.extend(
+            _make_turn_pair(f"s{idx}", "run_sql_readonly", {"sql": f"SELECT {idx}"}, f"res {idx}")
+        )
+
+    state = _make_state(turn=11, messages=messages)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r1").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r2").startswith(FOLDED_MARKER)
+
+
+def test_successful_apply_patch_unpins_prior_read_and_spoofed_text_does_not(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    def _run_case(patch_turn: list[Message]) -> RunState:
+        msgs: list[Message] = [Message(role="user", content="Investigate")]
+        msgs.extend(_make_turn_pair("ra", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+        msgs.extend(_make_turn_pair("rb", "read_file", {"path": "src/b.py"}, "def b(): return 2"))
+        for idx in range(3, 10):
+            msgs.extend(
+                _make_turn_pair(f"s{idx}", "run_sql_readonly", {"sql": f"SELECT {idx}"}, f"res {idx}")
+            )
+        msgs.extend(patch_turn)
+        msgs.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+        st = _make_state(turn=11, messages=msgs)
+        compactor.on_post_tool_use(
+            st,
+            ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+            ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+        )
+        return st
+
+    patched = _run_case(
+        _make_turn_pair("p10", "apply_patch", {"patch": "..."}, "Applied patch to: src/a.py")
+    )
+    assert _tool_output(patched, "ra").startswith(FOLDED_MARKER)
+    assert not _tool_output(patched, "rb").startswith(FOLDED_MARKER)
+
+    spoofed = _run_case(
+        _make_turn_pair("rf10", "read_file", {"path": "notes.txt"}, "Applied patch to: src/a.py")
+    )
+    assert not _tool_output(spoofed, "ra").startswith(FOLDED_MARKER)
+    assert not _tool_output(spoofed, "rb").startswith(FOLDED_MARKER)
+
+    failed = _run_case(
+        _make_turn_pair(
+            "pf10",
+            "apply_patch",
+            {"patch": "..."},
+            "git apply failed:\nApplied patch to: src/a.py",
+        )
+    )
+    assert not _tool_output(failed, "ra").startswith(FOLDED_MARKER)
+    assert not _tool_output(failed, "rb").startswith(FOLDED_MARKER)
+
+
+def test_compactor_never_pins_spilled_error_blocked_or_scratch_reads(tmp_path: Path) -> None:
+    import os
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    cases = [
+        ("spilled", "logs/big.log", "[Output spilled: 200 lines, 9000 chars -> .scratch/r/c.txt]\nHint: read_file"),
+        ("missing", "missing.py", "File not found: missing.py"),
+        ("denied", "../etc/passwd", "Permission denied: Path escapes workspace/: ../etc/passwd"),
+        ("blocked", "secret.log", "BLOCKED by hook: Role da cannot read Spark event logs"),
+        ("skipped", "aborted.py", "Tool skipped: Run aborted by hook."),
+        ("scratch1", ".scratch/run-1/c1.txt", "1: spilled line"),
+        ("scratch2", "./.scratch/run-1/c2.txt", "1: spilled line 2"),
+        ("literal_bs", ".scratch\\literal.log", "1: literal backslash file"),
+        ("good", "src/good.py", "1: def ok(): return True"),
+    ]
+    for call_id, path, content in cases:
+        messages.extend(_make_turn_pair(call_id, "read_file", {"path": path}, content))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+
+    state = _make_state(turn=11, messages=messages)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    for call_id in ("spilled", "missing", "denied", "blocked", "skipped", "scratch1", "scratch2"):
+        assert _tool_output(state, call_id).startswith(FOLDED_MARKER), call_id
+    if os.sep == "/":
+        assert not _tool_output(state, "literal_bs").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "good").startswith(FOLDED_MARKER)
+
+
+def test_compactor_pin_caps_and_emergency_cost_ratio_force_folding(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    msgs_files: list[Message] = [Message(role="user", content="Investigate")]
+    for idx in range(1, 9):
+        msgs_files.extend(_make_turn_pair(f"f{idx}", "read_file", {"path": f"f{idx}.py"}, f"code {idx}"))
+    msgs_files.extend(_make_turn_pair("s9", "run_sql_readonly", {"sql": "SELECT 9"}, "res 9"))
+    msgs_files.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    st_files = _make_state(turn=11, messages=msgs_files)
+    compactor.on_post_tool_use(
+        st_files,
+        ToolCall(id="s10", name="run_sql_readonly", arguments={"sql": "SELECT 10"}),
+        ToolResult(tool_call_id="s10", name="run_sql_readonly", output="ok"),
+    )
+    assert _tool_output(st_files, "f1").startswith(FOLDED_MARKER)
+    assert _tool_output(st_files, "f2").startswith(FOLDED_MARKER)
+    for idx in range(3, 9):
+        assert not _tool_output(st_files, f"f{idx}").startswith(FOLDED_MARKER)
+
+    msgs_chars: list[Message] = [Message(role="user", content="Investigate")]
+    msgs_chars.extend(_make_turn_pair("big1_old", "read_file", {"path": "big1.py"}, "tiny"))
+    msgs_chars.extend(_make_turn_pair("big1", "read_file", {"path": "big1.py"}, "A" * 5000))
+    msgs_chars.extend(_make_turn_pair("big2", "read_file", {"path": "big2.py"}, "B" * 5000))
+    msgs_chars.extend(_make_turn_pair("big3", "read_file", {"path": "big3.py"}, "C" * 5000))
+    msgs_chars.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    msgs_chars.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    st_chars = _make_state(turn=11, messages=msgs_chars)
+    compactor.on_post_tool_use(
+        st_chars,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+    assert _tool_output(st_chars, "big1_old").startswith(FOLDED_MARKER)
+    assert _tool_output(st_chars, "big1").startswith(FOLDED_MARKER)
+    assert not _tool_output(st_chars, "big2").startswith(FOLDED_MARKER)
+    assert not _tool_output(st_chars, "big3").startswith(FOLDED_MARKER)
+
+    msgs_total: list[Message] = [Message(role="user", content="Investigate")]
+    msgs_total.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+    msgs_total.extend(_make_turn_pair("huge_sql", "run_sql_readonly", {"sql": "SELECT 2"}, "X" * 49_000))
+    msgs_total.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    msgs_total.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    st_total = _make_state(turn=11, messages=msgs_total)
+    compactor.on_post_tool_use(
+        st_total,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+    assert _tool_output(st_total, "r1").startswith(FOLDED_MARKER)
+    assert _tool_output(st_total, "huge_sql").startswith(FOLDED_MARKER)
+
+    def _cost_state(cost_usd: float) -> RunState:
+        msgs: list[Message] = [Message(role="user", content="Investigate")]
+        msgs.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+        msgs.extend(_make_turn_pair("s2", "run_sql_readonly", {"sql": "SELECT 2"}, "res 2"))
+        msgs.extend(_make_turn_pair("s3", "run_sql_readonly", {"sql": "SELECT 3"}, "res 3"))
+        msgs.extend(_make_turn_pair("s4", "run_sql_readonly", {"sql": "SELECT 4"}, "res 4"))
+        st = _make_state(turn=4, cost_usd=cost_usd, messages=msgs)
+        compactor.on_post_tool_use(
+            st,
+            ToolCall(id="s4", name="run_sql_readonly", arguments={"sql": "SELECT 4"}),
+            ToolResult(tool_call_id="s4", name="run_sql_readonly", output="ok"),
+        )
+        return st
+
+    normal_budget = _cost_state(1.30)
+    assert not _tool_output(normal_budget, "r1").startswith(FOLDED_MARKER)
+    assert _tool_output(normal_budget, "s2").startswith(FOLDED_MARKER)
+
+    emergency_budget = _cost_state(1.70)
+    assert _tool_output(emergency_budget, "r1").startswith(FOLDED_MARKER)
+    assert _tool_output(emergency_budget, "s2").startswith(FOLDED_MARKER)
+
+
+def test_compactor_pinning_is_idempotent_with_no_extra_metadata(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+    messages.extend(_make_turn_pair("s2", "run_sql_readonly", {"sql": "SELECT 2"}, "res 2"))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state = _make_state(turn=11, messages=messages)
+
+    tc = ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"})
+    res = ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok")
+    compactor.on_post_tool_use(state, tc, res)
+
+    first_messages = [m.model_copy(deep=True) for m in state.messages]
+    first_meta = json.loads(json.dumps(state.metadata))
+    assert set(state.metadata.keys()) <= {"started_at", "compaction"}
+    assert not _tool_output(state, "r1").startswith(FOLDED_MARKER)
+    assert _tool_output(state, "s2").startswith(FOLDED_MARKER)
+
+    compactor.on_post_tool_use(state, tc, res)
+    assert state.messages == first_messages
+    assert state.metadata == first_meta
+
+
+def test_compactor_pin_max_files_zero_disables_pinning_and_validates_non_negative(
+    tmp_path: Path,
+) -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        LimitsPolicy(compactor_pin_max_files=-1)
+    with pytest.raises(ValidationError):
+        LimitsPolicy(compactor_pin_max_chars=-1)
+    with pytest.raises(ValidationError):
+        LimitsPolicy(compactor_pin_total_chars_cap=-1)
+    with pytest.raises(ValidationError):
+        LimitsPolicy(compactor_pin_emergency_ratio=-0.1)
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(
+        workspace_root=ws,
+        limits=LimitsPolicy(compactor_pin_max_files=0),
+        recent_turns_to_keep=2,
+    )
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+    messages.extend(_make_turn_pair("s2", "run_sql_readonly", {"sql": "SELECT 2"}, "res 2"))
+    messages.extend(_make_turn_pair("s3", "run_sql_readonly", {"sql": "SELECT 3"}, "res 3"))
+    state = _make_state(turn=11, messages=messages)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s3", name="run_sql_readonly", arguments={"sql": "SELECT 3"}),
+        ToolResult(tool_call_id="s3", name="run_sql_readonly", output="ok"),
+    )
+    assert _tool_output(state, "r1").startswith(FOLDED_MARKER)
+
+
+def test_compactor_apply_patch_metadata_handles_commas_and_preserves_unrelated_file(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r_comma", "read_file", {"path": "models/a,b.sql"}, "SELECT 1"))
+    messages.extend(_make_turn_pair("r_bsql", "read_file", {"path": "b.sql"}, "SELECT 2"))
+    messages.extend(_make_turn_pair("r_other", "read_file", {"path": "src/b.py"}, "def b(): return 2"))
+    for idx in range(4, 10):
+        messages.extend(
+            _make_turn_pair(f"s{idx}", "run_sql_readonly", {"sql": f"SELECT {idx}"}, f"res {idx}")
+        )
+    patch_call = ToolCall(id="p10", name="apply_patch", arguments={"patch": "..."})
+    patch_result = ToolResult(
+        tool_call_id="p10",
+        name="apply_patch",
+        output="Applied patch to: models/a,b.sql",
+        metadata={"patched_files": ["models/a,b.sql"]},
+    )
+    messages.append(Message(role="assistant", tool_calls=[patch_call]))
+    state = _make_state(turn=10, messages=messages)
+    compactor.on_post_tool_use(state, patch_call, patch_result)
+    state.messages.append(
+        Message(
+            role="tool",
+            tool_call_id="p10",
+            tool_name="apply_patch",
+            content=patch_result.output,
+        )
+    )
+    state.messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state.turn = 11
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r_comma").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r_bsql").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r_other").startswith(FOLDED_MARKER)
+
+
+def test_compactor_apply_patch_metadata_handles_comma_space_filename(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r_cs", "read_file", {"path": "models/a, b.sql"}, "SELECT 1"))
+    messages.extend(_make_turn_pair("r_b", "read_file", {"path": "b.sql"}, "SELECT 2"))
+    for idx in range(3, 10):
+        messages.extend(
+            _make_turn_pair(f"s{idx}", "run_sql_readonly", {"sql": f"SELECT {idx}"}, f"res {idx}")
+        )
+    patch_call = ToolCall(id="p10", name="apply_patch", arguments={"patch": "..."})
+    patch_result = ToolResult(
+        tool_call_id="p10",
+        name="apply_patch",
+        output="Applied patch to: models/a, b.sql",
+        metadata={"patched_files": ["models/a, b.sql"]},
+    )
+    messages.append(Message(role="assistant", tool_calls=[patch_call]))
+    state = _make_state(turn=10, messages=messages)
+    compactor.on_post_tool_use(state, patch_call, patch_result)
+    state.messages.append(
+        Message(role="tool", tool_call_id="p10", tool_name="apply_patch", content=patch_result.output)
+    )
+    state.messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state.turn = 11
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r_cs").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r_b").startswith(FOLDED_MARKER)
+
+
+def test_compactor_apply_patch_metadata_survives_pii_redaction(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+    pipeline = HookPipeline(post_tool_hooks=[PiiRedactorHook(), compactor])
+
+    pii_path = "reports/alice@example.com.sql"
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r_pii", "read_file", {"path": pii_path}, "SELECT 1"))
+    messages.extend(_make_turn_pair("r_ok", "read_file", {"path": "src/other.py"}, "def x(): return 1"))
+    for idx in range(3, 10):
+        messages.extend(
+            _make_turn_pair(f"s{idx}", "run_sql_readonly", {"sql": f"SELECT {idx}"}, f"res {idx}")
+        )
+    patch_call = ToolCall(id="p10", name="apply_patch", arguments={"patch": "..."})
+    patch_result = ToolResult(
+        tool_call_id="p10",
+        name="apply_patch",
+        output=f"Applied patch to: {pii_path}",
+        metadata={"patched_files": [pii_path]},
+    )
+    messages.append(Message(role="assistant", tool_calls=[patch_call]))
+    state = _make_state(turn=10, messages=messages)
+    final_result, _, _, _ = pipeline.run_post_tool(state, patch_call, patch_result)
+    assert pii_path not in final_result.output
+    state.messages.append(
+        Message(role="tool", tool_call_id="p10", tool_name="apply_patch", content=final_result.output)
+    )
+    state.messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state.turn = 11
+    pipeline.run_post_tool(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r_pii").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r_ok").startswith(FOLDED_MARKER)
+
+
+def test_compactor_apply_patch_metadata_handles_spilled_multifile_output(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    targets = [f"models/m_{idx:03d}_very_long_segment_name.sql" for idx in range(200)]
+    output = f"Applied patch to: {', '.join(targets)}"
+    assert len(output) > compactor.limits.compactor_max_chars
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r_first", "read_file", {"path": targets[0]}, "SELECT 0"))
+    messages.extend(_make_turn_pair("r_last", "read_file", {"path": targets[-1]}, "SELECT 199"))
+    messages.extend(_make_turn_pair("r_keep", "read_file", {"path": "src/keep.py"}, "def k(): return 1"))
+    for idx in range(4, 10):
+        messages.extend(
+            _make_turn_pair(f"s{idx}", "run_sql_readonly", {"sql": f"SELECT {idx}"}, f"res {idx}")
+        )
+    patch_call = ToolCall(id="p10", name="apply_patch", arguments={"patch": "..."})
+    patch_result = ToolResult(
+        tool_call_id="p10",
+        name="apply_patch",
+        output=output,
+        metadata={"patched_files": targets},
+    )
+    messages.append(Message(role="assistant", tool_calls=[patch_call]))
+    state = _make_state(turn=10, messages=messages)
+    decision = compactor.on_post_tool_use(state, patch_call, patch_result)
+    assert decision.action == "modify"
+    assert decision.modified_output is not None
+    assert decision.modified_output.startswith("[Output spilled:")
+    state.messages.append(
+        Message(
+            role="tool",
+            tool_call_id="p10",
+            tool_name="apply_patch",
+            content=decision.modified_output,
+        )
+    )
+    state.messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state.turn = 11
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r_first").startswith(FOLDED_MARKER)
+    assert _tool_output(state, "r_last").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r_keep").startswith(FOLDED_MARKER)
+
+
+def test_compactor_apply_patch_preserves_posix_literal_backslash_and_leading_space(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from src.hooks.compactor import _extract_applied_patch_paths
+
+    if os.name == "nt":
+        pytest.skip("POSIX literal backslash test")
+
+    assert _extract_applied_patch_paths("Applied patch to: src/a\b.py") == ["src/a\b.py"]
+    assert _extract_applied_patch_paths("Applied patch to:  leading.sql") == [" leading.sql"]
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r_bs", "read_file", {"path": "src/a\b.py"}, "bs = 1"))
+    messages.extend(_make_turn_pair("r_slash", "read_file", {"path": "src/a/b.py"}, "sl = 2"))
+    for idx in range(3, 10):
+        messages.extend(
+            _make_turn_pair(f"s{idx}", "run_sql_readonly", {"sql": f"SELECT {idx}"}, f"res {idx}")
+        )
+    patch_call = ToolCall(id="p10", name="apply_patch", arguments={"patch": "..."})
+    patch_result = ToolResult(
+        tool_call_id="p10",
+        name="apply_patch",
+        output="Applied patch to: src/a\b.py",
+        metadata={"patched_files": ["src/a\b.py"]},
+    )
+    messages.append(Message(role="assistant", tool_calls=[patch_call]))
+    state = _make_state(turn=10, messages=messages)
+    compactor.on_post_tool_use(state, patch_call, patch_result)
+    state.messages.append(
+        Message(role="tool", tool_call_id="p10", tool_name="apply_patch", content=patch_result.output)
+    )
+    state.messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state.turn = 11
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r_bs").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r_slash").startswith(FOLDED_MARKER)
+
+
+def test_compactor_folds_general_exception_and_error_prefixes(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(
+        workspace_root=ws,
+        limits=LimitsPolicy(compactor_pin_max_files=20),
+        recent_turns_to_keep=2,
+    )
+
+    cases = [
+        ("fnf", "FileNotFoundError: nope"),
+        ("isdir", "IsADirectoryError: is a dir"),
+        ("notdir", "NotADirectoryError: not a dir"),
+        ("timeout", "TimeoutError: timed out"),
+        ("blocking", "BlockingIOError: busy"),
+        ("unicode", "UnicodeDecodeError: bad byte"),
+        ("syntax", "SyntaxError: bad syntax"),
+        ("custom_exc", "CustomException: boom"),
+        ("lower_err", "error: bad regex"),
+        ("invalid_colon", "Invalid:missing_space"),
+    ]
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    for call_id, content in cases:
+        messages.extend(_make_turn_pair(call_id, "read_file", {"path": f"{call_id}.py"}, content))
+    messages.extend(_make_turn_pair("good", "read_file", {"path": "src/good.py"}, "1: ok"))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+
+    state = _make_state(turn=11, messages=messages)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    for call_id, _ in cases:
+        assert _tool_output(state, call_id).startswith(FOLDED_MARKER), call_id
+    assert not _tool_output(state, "good").startswith(FOLDED_MARKER)
+
+
+def test_compactor_recent_window_read_supersedes_older_pinned_read(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=3)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r_a_old", "read_file", {"path": "models/a.sql"}, "old a"))
+    messages.extend(_make_turn_pair("r_b_old", "read_file", {"path": "models/b.sql"}, "good b"))
+    messages.extend(_make_turn_pair("r_c_old", "read_file", {"path": "models/c.sql"}, "good c"))
+    for idx in range(4, 10):
+        messages.extend(
+            _make_turn_pair(f"s{idx}", "run_sql_readonly", {"sql": f"SELECT {idx}"}, f"res {idx}")
+        )
+    messages.extend(_make_turn_pair("r_a_new", "read_file", {"path": "./models/a.sql"}, "new a"))
+    messages.extend(
+        _make_turn_pair("r_b_err", "read_file", {"path": "models/b.sql"}, "FileNotFoundError: gone")
+    )
+    messages.extend(
+        _make_turn_pair(
+            "r_c_spilled",
+            "read_file",
+            {"path": "models/c.sql"},
+            "[Output spilled: 200 lines, 9000 chars -> .scratch/r/c.txt]",
+        )
+    )
+
+    state = _make_state(turn=11, messages=messages)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="r_c_spilled", name="read_file", arguments={"path": "models/c.sql"}),
+        ToolResult(tool_call_id="r_c_spilled", name="read_file", output="ok"),
+    )
+
+    assert _tool_output(state, "r_a_old").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r_a_new").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r_b_old").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r_c_old").startswith(FOLDED_MARKER)
+
+
+def test_compactor_pin_emergency_ratio_rejects_above_one_and_inf() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        LimitsPolicy(compactor_pin_emergency_ratio=1.5)
+    with pytest.raises(ValidationError):
+        LimitsPolicy(compactor_pin_emergency_ratio=float("inf"))
+    with pytest.raises(ValidationError):
+        LimitsPolicy(compactor_pin_emergency_ratio=float("nan"))
+
+
+def test_compactor_total_chars_cap_includes_pending_unspilled_scratch_output(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+    for idx in range(2, 10):
+        messages.extend(
+            _make_turn_pair(f"s{idx}", "run_sql_readonly", {"sql": f"SELECT {idx}"}, f"res {idx}")
+        )
+    scratch_call = ToolCall(
+        id="sc10", name="read_file", arguments={"path": ".scratch/run-1/big.txt"}
+    )
+    scratch_res = ToolResult(
+        tool_call_id="sc10", name="read_file", output="X" * 49_000
+    )
+    messages.append(Message(role="assistant", tool_calls=[scratch_call]))
+    state = _make_state(turn=11, messages=messages)
+
+    decision = compactor.on_post_tool_use(state, scratch_call, scratch_res)
+    assert decision.action == "allow"
+    assert _tool_output(state, "r1").startswith(FOLDED_MARKER)
+
+
+def test_normalize_pinned_path_resolves_symlinked_workspace_root(tmp_path: Path) -> None:
+    from src.hooks.compactor import _normalize_pinned_path
+
+    real_ws = tmp_path / "real_ws"
+    real_ws.mkdir()
+    link_ws = tmp_path / "link_ws"
+    try:
+        link_ws.symlink_to(real_ws, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+
+    assert _normalize_pinned_path("models/a.sql", link_ws) == "models/a.sql"
+    assert _normalize_pinned_path("../escape.py", link_ws) == ""
+
+
+def test_compactor_mid_run_legacy_checkpoint_still_unpins_after_new_patch(tmp_path: Path) -> None:
+    compactor = ContextCompactorHook(workspace_root=tmp_path)
+    msgs = [
+        Message(role="system", content="sys"),
+        Message(role="user", content="inc"),
+        Message(role="assistant", tool_calls=[ToolCall(id="r1", name="read_file", arguments={"path": "models/a.sql"})]),
+        Message(role="tool", tool_call_id="r1", tool_name="read_file", content="# models/a.sql (lines 1-1 of 1)\n1: SELECT 1"),
+        Message(role="assistant", tool_calls=[ToolCall(id="p1", name="apply_patch", arguments={"patch": "p"})]),
+        Message(role="tool", tool_call_id="p1", tool_name="apply_patch", content="Applied patch to: models/a.sql"),
+        Message(role="assistant", tool_calls=[ToolCall(id="r2", name="read_file", arguments={"path": "models/b.sql"})]),
+        Message(role="tool", tool_call_id="r2", tool_name="read_file", content="# models/b.sql (lines 1-1 of 1)\n1: SELECT 2"),
+    ]
+    for i in range(3, 11):
+        msgs.append(Message(role="assistant", tool_calls=[ToolCall(id=f"q{i}", name="run_sql_readonly", arguments={"sql": f"SELECT {i}"})]))
+        msgs.append(Message(role="tool", tool_call_id=f"q{i}", tool_name="run_sql_readonly", content=f"row {i}"))
+    msgs.append(Message(role="assistant", tool_calls=[ToolCall(id="p2", name="apply_patch", arguments={"patch": "p2"})]))
+    state = _make_state(turn=11, messages=msgs)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="p2", name="apply_patch", arguments={"patch": "p2"}),
+        ToolResult(
+            tool_call_id="p2",
+            name="apply_patch",
+            output="Applied patch to: models/b.sql",
+            metadata={"patched_files": ["models/b.sql"]},
+        ),
+    )
+    assert state.messages[3].content.startswith(FOLDED_MARKER)
+    assert state.messages[7].content.startswith(FOLDED_MARKER)
