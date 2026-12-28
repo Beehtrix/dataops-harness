@@ -284,9 +284,6 @@ def _select_pinned_read_indices(
             projected_base_chars += len(_fold_tool_message(msg))
         else:
             projected_base_chars += len(msg.content)
-    if projected_base_chars > max_total_chars:
-        return set()
-
     def _candidate_read_path(idx: int) -> str | None:
         msg = messages[idx]
         if msg.role != "tool" or msg.tool_name != "read_file" or not msg.content.strip():
@@ -338,9 +335,19 @@ def _select_pinned_read_indices(
         if len(selected) >= max_files:
             break
 
-    while selected and projected_total > max_total_chars:
-        _, delta = selected.pop()
-        projected_total -= delta
+    min_achievable_total = projected_base_chars + sum(
+        delta for _, delta in selected if delta < 0
+    )
+    if min_achievable_total > max_total_chars:
+        return set()
+
+    evict_pos = len(selected) - 1
+    while evict_pos >= 0 and projected_total > max_total_chars:
+        _, delta = selected[evict_pos]
+        if delta > 0:
+            selected.pop(evict_pos)
+            projected_total -= delta
+        evict_pos -= 1
     return {idx for idx, _ in selected}
 
 
