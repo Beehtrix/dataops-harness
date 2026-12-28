@@ -86,8 +86,8 @@ class LimitsPolicy(BaseModel):
     compactor_max_chars: int = 4000
     compactor_fold_after_turns: int = 10
     compactor_fold_budget_ratio: float = 0.65
-    compactor_pin_max_files: int = Field(default=6, ge=0)
-    compactor_pin_max_chars: int = Field(default=12_000, ge=0)
+    compactor_pin_max_files: int = Field(default=10, ge=0)
+    compactor_pin_max_chars: int = Field(default=18_000, ge=0)
     compactor_pin_total_chars_cap: int = Field(default=48_000, ge=0)
     compactor_pin_emergency_ratio: float = Field(default=0.85, ge=0.0, le=1.0)
 

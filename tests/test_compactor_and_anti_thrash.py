@@ -910,6 +910,7 @@ def test_compactor_fold_invalidates_read_file_signatures_preserving_strikes(
             compactor_max_chars=4000,
             compactor_fold_after_turns=10,
             compactor_fold_budget_ratio=0.65,
+            compactor_pin_max_files=0,
         ),
         recent_turns_to_keep=2,
     )
@@ -1148,6 +1149,7 @@ def test_compactor_fold_pairs_reused_duplicate_and_empty_tool_call_ids(
         compactor_max_chars=4000,
         compactor_fold_after_turns=10,
         compactor_fold_budget_ratio=0.65,
+        compactor_pin_max_files=0,
     )
 
     def _run_case(run_id: str, responses: list[TurnResponse]) -> RunState:
