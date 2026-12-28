@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import posixpath
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -9,10 +11,28 @@ from typing import Any
 
 from src.core.context import Message, RunState, RunStatus, ToolCall, ToolResult
 from src.core.policy import LimitsPolicy, PoliciesConfig, load_policies
-from src.hooks.anti_thrash import invalidate_folded_signatures
+from src.hooks.anti_thrash import invalidate_folded_signatures, pair_tool_calls_with_results
 from src.hooks.base import PostToolDecision, PostToolUseHook
 
 FOLDED_MARKER = "[Compacted "
+_APPLIED_PATCH_PREFIX = "Applied patch to:"
+_UNPINNABLE_READ_PREFIXES = (
+    FOLDED_MARKER,
+    "[Output spilled:",
+    "File not found:",
+    "Permission denied:",
+    "BLOCKED by hook:",
+    "Tool skipped:",
+    "Tool execution interrupted before checkpoint completion.",
+    "Unknown tool:",
+    "Invalid ",
+    "Path escapes",
+    "ValueError:",
+    "KeyError:",
+    "OSError:",
+    "RuntimeError:",
+    "Error:",
+)
 _ERROR_LINE_RE = re.compile(
     r"(?:\b(?:ERROR|FATAL|CRITICAL|FAIL(?:ED)?|Traceback|Exception|OutOfMemoryError|AssertionError)\b|\bCaused by:)",
     re.IGNORECASE,
@@ -158,6 +178,136 @@ def _fold_tool_message(msg: Message) -> str:
     return f"{FOLDED_MARKER}{tool_label} | {len(lines)}L, {len(content)}C] {preview}"
 
 
+def _is_scratch_path(raw_path: str, workspace_root: Path | None = None) -> bool:
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return False
+    if workspace_root is not None:
+        scratch_root = (workspace_root / ".scratch").resolve()
+        return (workspace_root / cleaned).resolve().is_relative_to(scratch_root)
+    norm = (
+        posixpath.normpath(cleaned)
+        if os.sep == "/"
+        else posixpath.normpath(cleaned.replace("\\", "/"))
+    )
+    return norm == ".scratch" or norm.startswith(".scratch/")
+
+
+def _normalize_pinned_path(raw_path: str, workspace_root: Path | None = None) -> str:
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return ""
+    if workspace_root is not None:
+        resolved = (workspace_root / cleaned).resolve()
+        if not resolved.is_relative_to(workspace_root):
+            return ""
+        rel = resolved.relative_to(workspace_root).as_posix()
+        return "" if rel in ("", ".") else rel
+    norm = (
+        posixpath.normpath(cleaned)
+        if os.sep == "/"
+        else posixpath.normpath(cleaned.replace("\\", "/"))
+    )
+    return "" if norm in ("", ".") else norm
+
+
+def _extract_read_file_path(messages: list[Message], tool_msg_idx: int) -> str | None:
+    """Return the requested path for the `read_file` tool message at `tool_msg_idx`."""
+    if tool_msg_idx < 0 or tool_msg_idx >= len(messages):
+        return None
+    msg = messages[tool_msg_idx]
+    if msg.role != "tool" or msg.tool_name != "read_file":
+        return None
+
+    run_start = tool_msg_idx
+    while run_start > 0 and messages[run_start - 1].role == "tool":
+        run_start -= 1
+    if run_start == 0 or messages[run_start - 1].role != "assistant":
+        return None
+    asst_idx = run_start - 1
+    run_end = tool_msg_idx + 1
+    while run_end < len(messages) and messages[run_end].role == "tool":
+        run_end += 1
+
+    for call, rel_idx, _ in pair_tool_calls_with_results(messages[asst_idx:run_end]):
+        if rel_idx is not None and asst_idx + rel_idx == tool_msg_idx:
+            if call.name != "read_file":
+                return None
+            raw_path = call.arguments.get("path")
+            return raw_path if isinstance(raw_path, str) and raw_path.strip() else None
+    return None
+
+
+def _extract_applied_patch_paths(content: str) -> list[str]:
+    """Parse normalized target paths from a successful `apply_patch` tool output."""
+    if not content:
+        return []
+    first_line = content.splitlines()[0].strip()
+    if not first_line.startswith(_APPLIED_PATCH_PREFIX):
+        return []
+    paths: list[str] = []
+    for entry in first_line[len(_APPLIED_PATCH_PREFIX) :].split(","):
+        cleaned = entry.strip().replace("\\", "/")
+        if not cleaned:
+            continue
+        norm = posixpath.normpath(cleaned)
+        if norm and norm != "." and norm not in paths:
+            paths.append(norm)
+    return paths
+
+
+def _select_pinned_read_indices(
+    messages: list[Message],
+    prefix_end: int,
+    recent_start: int,
+    *,
+    max_files: int,
+    max_chars: int,
+    max_total_chars: int,
+    workspace_root: Path | None = None,
+) -> set[int]:
+    """Select newest non-scratch, unpatched `read_file` message indices to keep unfolded."""
+    if max_files <= 0 or max_chars <= 0:
+        return set()
+    if sum(len(msg.content) for msg in messages) > max_total_chars:
+        return set()
+
+    last_patch_idx: dict[str, int] = {}
+    for idx in range(prefix_end, len(messages)):
+        msg = messages[idx]
+        if msg.role == "tool" and msg.tool_name == "apply_patch":
+            for patched_path in _extract_applied_patch_paths(msg.content):
+                last_patch_idx[patched_path] = idx
+
+    pinned: set[int] = set()
+    seen_paths: set[str] = set()
+    used_chars = 0
+    for idx in range(recent_start - 1, prefix_end - 1, -1):
+        msg = messages[idx]
+        if msg.role != "tool" or msg.tool_name != "read_file" or not msg.content.strip():
+            continue
+        if msg.content.startswith(_UNPINNABLE_READ_PREFIXES):
+            continue
+        raw_path = _extract_read_file_path(messages, idx)
+        if not raw_path or _is_scratch_path(raw_path, workspace_root):
+            continue
+        norm_path = _normalize_pinned_path(raw_path, workspace_root)
+        if not norm_path:
+            continue
+        if last_patch_idx.get(norm_path, -1) > idx:
+            continue
+        if norm_path in seen_paths:
+            continue
+        seen_paths.add(norm_path)
+        if used_chars + len(msg.content) > max_chars:
+            continue
+        pinned.add(idx)
+        used_chars += len(msg.content)
+        if len(pinned) >= max_files:
+            break
+    return pinned
+
+
 class ContextCompactorHook(PostToolUseHook):
     """Spills huge tool outputs, folds old tool history prefix-safely, and enforces budgets."""
 
@@ -209,7 +359,7 @@ class ContextCompactorHook(PostToolUseHook):
         scratch_root = (self.workspace_root / ".scratch").resolve()
         if tool_call.name == "read_file" and not result.is_error:
             path = str(tool_call.arguments.get("path") or "").strip()
-            if (self.workspace_root / path).resolve().is_relative_to(scratch_root):
+            if _is_scratch_path(path, self.workspace_root):
                 return None
 
         safe_run_id = _sanitize_segment(state.run_id, "run")
@@ -342,8 +492,24 @@ class ContextCompactorHook(PostToolUseHook):
         if recent_start <= prefix_end:
             return
 
+        cost_ratio = state.usage.cost_usd / max(self.limits.max_cost_usd, 1e-9)
+        if cost_ratio >= self.limits.compactor_pin_emergency_ratio:
+            pinned_indices: set[int] = set()
+        else:
+            pinned_indices = _select_pinned_read_indices(
+                state.messages,
+                prefix_end,
+                recent_start,
+                max_files=self.limits.compactor_pin_max_files,
+                max_chars=self.limits.compactor_pin_max_chars,
+                max_total_chars=self.limits.compactor_pin_total_chars_cap,
+                workspace_root=self.workspace_root,
+            )
+
         to_fold: dict[int, Message] = {}
         for idx in range(prefix_end, recent_start):
+            if idx in pinned_indices:
+                continue
             msg = state.messages[idx]
             if msg.role == "tool" and not msg.content.startswith(FOLDED_MARKER):
                 to_fold[idx] = msg

@@ -147,7 +147,11 @@ def test_compactor_folds_older_tool_messages_preserving_prefix_and_idempotency(
     """Older tool outputs fold while static prefix and recent turns stay byte-identical."""
     ws = tmp_path / "workspace"
     ws.mkdir()
-    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+    compactor = ContextCompactorHook(
+        workspace_root=ws,
+        limits=LimitsPolicy(compactor_pin_max_files=0),
+        recent_turns_to_keep=2,
+    )
 
     messages: list[Message] = [
         Message(role="system", content="STATIC_SYSTEM_PROMPT"),
@@ -518,6 +522,7 @@ def test_e2e_harness_loop_compactor_spill_prefix_cache_and_wire_adapters(
             compactor_max_chars=4000,
             compactor_fold_after_turns=10,
             compactor_fold_budget_ratio=0.65,
+            compactor_pin_max_files=0,
         ),
         recent_turns_to_keep=2,
     )
@@ -1784,6 +1789,7 @@ def test_fold_still_expires_reads_from_legacy_checkpoints(
             TurnResponse(tool_calls=[again]),
             TurnResponse(content="Done"),
         ],
+        limits=LimitsPolicy(compactor_pin_max_files=0),
     )
     (tmp_path / f"workspace/f{reread}.py").write_text("file", encoding="utf-8")
     resumed = loop.resume("probe", extra_turns=20 - turns)
@@ -1825,3 +1831,375 @@ def test_legacy_checkpoint_keeps_non_read_empty_path_permission_denied(tmp_path:
     ).resume("probe", extra_turns=5)
     assert _tool_output(resumed, "g1").startswith(FOLDED_MARKER)
     assert resumed.metadata[ANTI_THRASH_METADATA_KEY]["strikes"] == 1
+
+
+def _make_turn_pair(call_id: str, name: str, arguments: dict[str, object], content: str) -> list[Message]:
+    tc = ToolCall(id=call_id, name=name, arguments=arguments)
+    return [
+        Message(role="assistant", tool_calls=[tc]),
+        Message(role="tool", tool_call_id=call_id, tool_name=name, content=content),
+    ]
+
+
+def test_compactor_pins_small_source_reads_while_folding_sql_and_grep(tmp_path: Path) -> None:
+    """Small non-scratch source reads stay pinned past turn 10 while SQL and grep outputs fold."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [
+        Message(role="system", content="STATIC_SYSTEM_PROMPT"),
+        Message(role="user", content="INCIDENT_INITIAL_PROMPT"),
+    ]
+    source_body = "# models/fct_gmv.sql (lines 1-3 of 3)\n1: SELECT id, gmv\n2: FROM raw_orders\n3: WHERE status = 'paid'"
+    messages.extend(_make_turn_pair("r1", "read_file", {"path": "models/fct_gmv.sql"}, source_body))
+    messages.extend(
+        _make_turn_pair(
+            "s2",
+            "run_sql_readonly",
+            {"sql": "SELECT * FROM fct_gmv"},
+            json.dumps({"sql": "SELECT * FROM fct_gmv", "columns": ["id"], "rows": [[i] for i in range(20)]}),
+        )
+    )
+    messages.extend(
+        _make_turn_pair(
+            "g3",
+            "grep_search",
+            {"pattern": "gmv"},
+            "models/fct_gmv.sql:1: SELECT gmv\n" + ("match line\n" * 15),
+        )
+    )
+    for idx in range(4, 12):
+        messages.extend(
+            _make_turn_pair(
+                f"s{idx}",
+                "run_sql_readonly",
+                {"sql": f"SELECT {idx}"},
+                f"sql result {idx} " + ("x" * 120),
+            )
+        )
+
+    state = _make_state(turn=11, messages=messages)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r1") == source_body
+    assert _tool_output(state, "s2").startswith(FOLDED_MARKER)
+    assert _tool_output(state, "g3").startswith(FOLDED_MARKER)
+    assert _tool_output(state, "s9").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "s10").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "s11").startswith(FOLDED_MARKER)
+
+
+def test_pinned_read_file_still_triggers_anti_thrash_on_repeat(tmp_path: Path) -> None:
+    """Repeating a visibly pinned read_file still counts in AntiThrashHook and earns a strike."""
+    ws = tmp_path / "workspace"
+    (ws / "models").mkdir(parents=True)
+    (ws / "models" / "a.sql").write_text("SELECT 1 AS a;\n", encoding="utf-8")
+
+    responses = [
+        TurnResponse(
+            tool_calls=[ToolCall(id="r1", name="read_file", arguments={"path": "models/a.sql"})]
+        ),
+        *[
+            TurnResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=f"s{idx}",
+                        name="run_sql_readonly",
+                        arguments={"sql": f"SELECT {idx}"},
+                    )
+                ]
+            )
+            for idx in range(2, 12)
+        ],
+        TurnResponse(
+            tool_calls=[ToolCall(id="r2", name="read_file", arguments={"path": "models/a.sql"})]
+        ),
+        TurnResponse(content="Done"),
+    ]
+    state = _probe_run(tmp_path, responses)
+
+    assert not _tool_output(state, "r1").startswith(FOLDED_MARKER)
+    assert _tool_output(state, "s2").startswith(FOLDED_MARKER)
+    thrash = state.metadata[ANTI_THRASH_METADATA_KEY]
+    assert thrash["strikes"] == 1
+    assert thrash["call_counts"]['read_file:{"path":"models/a.sql"}'] == 2
+
+
+def test_rereading_same_file_supersedes_and_folds_earlier_read(tmp_path: Path) -> None:
+    """Only the newest read of a normalized path remains pinned; earlier reads fold."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(
+        _make_turn_pair(
+            "r1",
+            "read_file",
+            {"path": "models/a.sql", "start_line": 1, "end_line": 5},
+            "# models/a.sql (lines 1-5 of 20)\n1: old slice",
+        )
+    )
+    messages.extend(
+        _make_turn_pair(
+            "r2",
+            "read_file",
+            {"path": "./models/a.sql", "start_line": 1, "end_line": 20},
+            "# ./models/a.sql (lines 1-20 of 20)\n1: new slice",
+        )
+    )
+    for idx in range(3, 12):
+        messages.extend(
+            _make_turn_pair(f"s{idx}", "run_sql_readonly", {"sql": f"SELECT {idx}"}, f"res {idx}")
+        )
+
+    state = _make_state(turn=11, messages=messages)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r1").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "r2").startswith(FOLDED_MARKER)
+
+
+def test_successful_apply_patch_unpins_prior_read_and_spoofed_text_does_not(
+    tmp_path: Path,
+) -> None:
+    """Real apply_patch (even in the recent window) unpins stale reads; spoofed or failed text does not."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    def _run_case(patch_turn: list[Message]) -> RunState:
+        msgs: list[Message] = [Message(role="user", content="Investigate")]
+        msgs.extend(_make_turn_pair("ra", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+        msgs.extend(_make_turn_pair("rb", "read_file", {"path": "src/b.py"}, "def b(): return 2"))
+        for idx in range(3, 10):
+            msgs.extend(
+                _make_turn_pair(f"s{idx}", "run_sql_readonly", {"sql": f"SELECT {idx}"}, f"res {idx}")
+            )
+        msgs.extend(patch_turn)
+        msgs.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+        st = _make_state(turn=11, messages=msgs)
+        compactor.on_post_tool_use(
+            st,
+            ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+            ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+        )
+        return st
+
+    # Real successful apply_patch in the recent window unpins src/a.py while src/b.py stays pinned.
+    patched = _run_case(
+        _make_turn_pair("p10", "apply_patch", {"patch": "..."}, "Applied patch to: src/a.py")
+    )
+    assert _tool_output(patched, "ra").startswith(FOLDED_MARKER)
+    assert not _tool_output(patched, "rb").startswith(FOLDED_MARKER)
+
+    # Spoofed text inside read_file must NOT unpin src/a.py.
+    spoofed = _run_case(
+        _make_turn_pair("rf10", "read_file", {"path": "notes.txt"}, "Applied patch to: src/a.py")
+    )
+    assert not _tool_output(spoofed, "ra").startswith(FOLDED_MARKER)
+    assert not _tool_output(spoofed, "rb").startswith(FOLDED_MARKER)
+
+    # Failed apply_patch must NOT unpin src/a.py.
+    failed = _run_case(
+        _make_turn_pair(
+            "pf10",
+            "apply_patch",
+            {"patch": "..."},
+            "git apply failed:\nApplied patch to: src/a.py",
+        )
+    )
+    assert not _tool_output(failed, "ra").startswith(FOLDED_MARKER)
+    assert not _tool_output(failed, "rb").startswith(FOLDED_MARKER)
+
+
+def test_compactor_never_pins_spilled_error_blocked_or_scratch_reads(tmp_path: Path) -> None:
+    """Spilled outputs, error/block results, and .scratch/ reads fold; literal backslash file stays pinned on POSIX."""
+    import os
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    cases = [
+        ("spilled", "logs/big.log", "[Output spilled: 200 lines, 9000 chars -> .scratch/r/c.txt]\nHint: read_file"),
+        ("missing", "missing.py", "File not found: missing.py"),
+        ("denied", "../etc/passwd", "Permission denied: Path escapes workspace/: ../etc/passwd"),
+        ("blocked", "secret.log", "BLOCKED by hook: Role da cannot read Spark event logs"),
+        ("skipped", "aborted.py", "Tool skipped: Run aborted by hook."),
+        ("scratch1", ".scratch/run-1/c1.txt", "1: spilled line"),
+        ("scratch2", "./.scratch/run-1/c2.txt", "1: spilled line 2"),
+        ("literal_bs", ".scratch\\literal.log", "1: literal backslash file"),
+        ("good", "src/good.py", "1: def ok(): return True"),
+    ]
+    for call_id, path, content in cases:
+        messages.extend(_make_turn_pair(call_id, "read_file", {"path": path}, content))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+
+    state = _make_state(turn=11, messages=messages)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+
+    for call_id in ("spilled", "missing", "denied", "blocked", "skipped", "scratch1", "scratch2"):
+        assert _tool_output(state, call_id).startswith(FOLDED_MARKER), call_id
+    if os.sep == "/":
+        assert not _tool_output(state, "literal_bs").startswith(FOLDED_MARKER)
+    assert not _tool_output(state, "good").startswith(FOLDED_MARKER)
+
+
+def test_compactor_pin_caps_and_emergency_cost_ratio_force_folding(tmp_path: Path) -> None:
+    """max_files=6, max_chars=12000, total_chars_cap=48000, and cost_ratio>=0.85 force folding."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    # 1. max_files=6 keeps only the 6 newest distinct reads.
+    msgs_files: list[Message] = [Message(role="user", content="Investigate")]
+    for idx in range(1, 9):
+        msgs_files.extend(_make_turn_pair(f"f{idx}", "read_file", {"path": f"f{idx}.py"}, f"code {idx}"))
+    msgs_files.extend(_make_turn_pair("s9", "run_sql_readonly", {"sql": "SELECT 9"}, "res 9"))
+    msgs_files.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    st_files = _make_state(turn=11, messages=msgs_files)
+    compactor.on_post_tool_use(
+        st_files,
+        ToolCall(id="s10", name="run_sql_readonly", arguments={"sql": "SELECT 10"}),
+        ToolResult(tool_call_id="s10", name="run_sql_readonly", output="ok"),
+    )
+    assert _tool_output(st_files, "f1").startswith(FOLDED_MARKER)
+    assert _tool_output(st_files, "f2").startswith(FOLDED_MARKER)
+    for idx in range(3, 9):
+        assert not _tool_output(st_files, f"f{idx}").startswith(FOLDED_MARKER)
+
+    # 2. max_chars=12000 keeps 2 newest 5000-char reads and folds the 3rd (and prevents stale smaller read sneaking in).
+    msgs_chars: list[Message] = [Message(role="user", content="Investigate")]
+    msgs_chars.extend(_make_turn_pair("big1_old", "read_file", {"path": "big1.py"}, "tiny"))
+    msgs_chars.extend(_make_turn_pair("big1", "read_file", {"path": "big1.py"}, "A" * 5000))
+    msgs_chars.extend(_make_turn_pair("big2", "read_file", {"path": "big2.py"}, "B" * 5000))
+    msgs_chars.extend(_make_turn_pair("big3", "read_file", {"path": "big3.py"}, "C" * 5000))
+    msgs_chars.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    msgs_chars.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    st_chars = _make_state(turn=11, messages=msgs_chars)
+    compactor.on_post_tool_use(
+        st_chars,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+    assert _tool_output(st_chars, "big1_old").startswith(FOLDED_MARKER)
+    assert _tool_output(st_chars, "big1").startswith(FOLDED_MARKER)
+    assert not _tool_output(st_chars, "big2").startswith(FOLDED_MARKER)
+    assert not _tool_output(st_chars, "big3").startswith(FOLDED_MARKER)
+
+    # 3. total_chars_cap=48000 disables pinning when total message chars exceed the cap.
+    msgs_total: list[Message] = [Message(role="user", content="Investigate")]
+    msgs_total.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+    msgs_total.extend(_make_turn_pair("huge_sql", "run_sql_readonly", {"sql": "SELECT 2"}, "X" * 49_000))
+    msgs_total.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    msgs_total.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    st_total = _make_state(turn=11, messages=msgs_total)
+    compactor.on_post_tool_use(
+        st_total,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+    assert _tool_output(st_total, "r1").startswith(FOLDED_MARKER)
+    assert _tool_output(st_total, "huge_sql").startswith(FOLDED_MARKER)
+
+    # 4. cost_ratio 0.65 keeps pinning active; emergency ratio >= 0.85 disables pinning.
+    def _cost_state(cost_usd: float) -> RunState:
+        msgs: list[Message] = [Message(role="user", content="Investigate")]
+        msgs.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+        msgs.extend(_make_turn_pair("s2", "run_sql_readonly", {"sql": "SELECT 2"}, "res 2"))
+        msgs.extend(_make_turn_pair("s3", "run_sql_readonly", {"sql": "SELECT 3"}, "res 3"))
+        msgs.extend(_make_turn_pair("s4", "run_sql_readonly", {"sql": "SELECT 4"}, "res 4"))
+        st = _make_state(turn=4, cost_usd=cost_usd, messages=msgs)
+        compactor.on_post_tool_use(
+            st,
+            ToolCall(id="s4", name="run_sql_readonly", arguments={"sql": "SELECT 4"}),
+            ToolResult(tool_call_id="s4", name="run_sql_readonly", output="ok"),
+        )
+        return st
+
+    normal_budget = _cost_state(1.30)  # 0.65 < 0.85
+    assert not _tool_output(normal_budget, "r1").startswith(FOLDED_MARKER)
+    assert _tool_output(normal_budget, "s2").startswith(FOLDED_MARKER)
+
+    emergency_budget = _cost_state(1.70)  # 0.85 >= 0.85
+    assert _tool_output(emergency_budget, "r1").startswith(FOLDED_MARKER)
+    assert _tool_output(emergency_budget, "s2").startswith(FOLDED_MARKER)
+
+
+def test_compactor_pinning_is_idempotent_with_no_extra_metadata(tmp_path: Path) -> None:
+    """Running compaction twice is byte-identical and writes zero new RunState.metadata keys."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+    messages.extend(_make_turn_pair("s2", "run_sql_readonly", {"sql": "SELECT 2"}, "res 2"))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state = _make_state(turn=11, messages=messages)
+
+    tc = ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"})
+    res = ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok")
+    compactor.on_post_tool_use(state, tc, res)
+
+    first_messages = [m.model_copy(deep=True) for m in state.messages]
+    first_meta = json.loads(json.dumps(state.metadata))
+    assert set(state.metadata.keys()) <= {"started_at", "compaction"}
+    assert not _tool_output(state, "r1").startswith(FOLDED_MARKER)
+    assert _tool_output(state, "s2").startswith(FOLDED_MARKER)
+
+    compactor.on_post_tool_use(state, tc, res)
+    assert state.messages == first_messages
+    assert state.metadata == first_meta
+
+
+def test_compactor_pin_max_files_zero_disables_pinning_and_validates_non_negative(
+    tmp_path: Path,
+) -> None:
+    """Setting compactor_pin_max_files=0 disables pinning and negative thresholds are rejected."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        LimitsPolicy(compactor_pin_max_files=-1)
+    with pytest.raises(ValidationError):
+        LimitsPolicy(compactor_pin_max_chars=-1)
+    with pytest.raises(ValidationError):
+        LimitsPolicy(compactor_pin_total_chars_cap=-1)
+    with pytest.raises(ValidationError):
+        LimitsPolicy(compactor_pin_emergency_ratio=-0.1)
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(
+        workspace_root=ws,
+        limits=LimitsPolicy(compactor_pin_max_files=0),
+        recent_turns_to_keep=2,
+    )
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(_make_turn_pair("r1", "read_file", {"path": "src/a.py"}, "def a(): return 1"))
+    messages.extend(_make_turn_pair("s2", "run_sql_readonly", {"sql": "SELECT 2"}, "res 2"))
+    messages.extend(_make_turn_pair("s3", "run_sql_readonly", {"sql": "SELECT 3"}, "res 3"))
+    state = _make_state(turn=11, messages=messages)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s3", name="run_sql_readonly", arguments={"sql": "SELECT 3"}),
+        ToolResult(tool_call_id="s3", name="run_sql_readonly", output="ok"),
+    )
+    assert _tool_output(state, "r1").startswith(FOLDED_MARKER)
