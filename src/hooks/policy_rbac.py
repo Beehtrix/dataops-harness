@@ -9,6 +9,7 @@ from sqlglot import exp
 
 from src.core.context import RunState, ToolCall
 from src.core.policy import PoliciesConfig, RolePolicy, load_policies, normalize_sql_dialect
+from src.core.raw_manifest import targets_raw_lakehouse_path
 from src.core.worktree import extract_raw_patch_paths, format_patch_error
 from src.hooks.base import PreToolDecision, PreToolUseHook
 from src.hooks.sql_guard import (
@@ -36,8 +37,14 @@ _SPARK_LOG_SEGMENTS = frozenset(
 _SPARK_LOG_FILENAME_RE = re.compile(r"(?:spark[-_]?events?|event[-_]?logs?)", re.IGNORECASE)
 
 
+def _strip_dot_slash_prefix(path: str) -> str:
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
 def _normalize_patch_entry(entry: str) -> str:
-    return entry.strip().replace("\\", "/").lstrip("./")
+    return _strip_dot_slash_prefix(entry.strip().replace("\\", "/"))
 
 
 def _patch_target_allowed(rel_path: str, allow_patch_paths: list[str]) -> bool:
@@ -247,7 +254,7 @@ class PolicyRbacHook(PreToolUseHook):
             if allow_dot:
                 return "."
             raise PermissionError("Target path must reference a concrete file inside workspace/.")
-        return norm.lstrip("./")
+        return _strip_dot_slash_prefix(norm)
 
     @staticmethod
     def _targets_spark_event_log(raw_path: str, rel_path: str | None) -> bool:
@@ -303,7 +310,7 @@ class PolicyRbacHook(PreToolUseHook):
         allow_dot = tool_name == "grep_search"
 
         # Read-only skills/*.md playbooks are readable by all roles via `read_file`.
-        slash_rel = raw_path.strip().replace("\\", "/").lstrip("./")
+        slash_rel = _strip_dot_slash_prefix(raw_path.strip().replace("\\", "/"))
         if tool_name == "read_file" and (
             slash_rel == "skills" or slash_rel.startswith("skills/")
         ):
@@ -333,6 +340,16 @@ class PolicyRbacHook(PreToolUseHook):
                         reason=(
                             f"Role {role!r} with sql_scope={role_policy.sql_scope!r} is not "
                             f"allowed to read raw sample manifest ({raw_path!r})."
+                        ),
+                    )
+                if role_policy.sql_scope != "all_layers" and targets_raw_lakehouse_path(
+                    raw_path, skill_rel
+                ):
+                    return PreToolDecision(
+                        action="block",
+                        reason=(
+                            f"Role {role!r} with sql_scope={role_policy.sql_scope!r} is not "
+                            f"allowed to access raw lakehouse paths ({raw_path!r})."
                         ),
                     )
                 if not role_policy.allow_read_spark_event_logs and self._targets_spark_event_log(
@@ -441,6 +458,17 @@ class PolicyRbacHook(PreToolUseHook):
                     f"allowed to read raw sample manifest ({raw_path!r})."
                 ),
             )
+        if role_policy.sql_scope != "all_layers" and (
+            targets_raw_lakehouse_path(raw_check, rel_path)
+            or (resolved_rel is not None and targets_raw_lakehouse_path(resolved_rel, None))
+        ):
+            return PreToolDecision(
+                action="block",
+                reason=(
+                    f"Role {role!r} with sql_scope={role_policy.sql_scope!r} is not "
+                    f"allowed to access raw lakehouse paths ({raw_path!r})."
+                ),
+            )
         if not role_policy.allow_read_spark_event_logs and (
             self._targets_spark_event_log(raw_check, rel_path)
             or (resolved_rel is not None and self._targets_spark_event_log(resolved_rel, None))
@@ -482,6 +510,18 @@ class PolicyRbacHook(PreToolUseHook):
                 return True
         return False
 
+    @staticmethod
+    def _targets_raw_lakehouse_git_arg(arg: str) -> bool:
+        if targets_raw_lakehouse_path(arg):
+            return True
+        if ":" not in arg:
+            return False
+        return any(
+            targets_raw_lakehouse_path(arg.split(":", idx)[idx])
+            for idx in (1, 2)
+            if arg.count(":") >= idx
+        )
+
     def _check_git_inspect(
         self, role: str, role_policy: RolePolicy, arguments: dict[str, Any]
     ) -> PreToolDecision:
@@ -508,6 +548,14 @@ class PolicyRbacHook(PreToolUseHook):
                     reason=(
                         f"Role {role!r} with sql_scope={role_policy.sql_scope!r} cannot "
                         f"inspect raw sample manifest or incidents via git ({arg!r})."
+                    ),
+                )
+            if role_policy.sql_scope != "all_layers" and self._targets_raw_lakehouse_git_arg(arg):
+                return PreToolDecision(
+                    action="block",
+                    reason=(
+                        f"Role {role!r} with sql_scope={role_policy.sql_scope!r} cannot "
+                        f"inspect raw lakehouse paths via git ({arg!r})."
                     ),
                 )
             if not role_policy.allow_read_spark_event_logs and self._targets_spark_event_log(
