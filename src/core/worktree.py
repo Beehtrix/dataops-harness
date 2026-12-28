@@ -51,30 +51,205 @@ _UNIFIED_DIFF_EXAMPLE = (
 )
 
 
-_CODEX_PATCH_LINE_PREFIXES = ("*** Begin Patch", "*** Update File:", "*** End Patch")
+_CODEX_PATCH_LINE_PREFIXES = (
+    "*** Begin Patch",
+    "*** Update File:",
+    "*** Add File:",
+    "*** Delete File:",
+    "*** End Patch",
+)
 _BARE_HUNK_RE = re.compile(r"^@@(?:.*@@)?$")
+_ZERO_CONTEXT_HINT = (
+    "Include at least 1 unchanged context line before and after changes in each hunk."
+)
+_RETRYABLE_PATCH_FAILED_RE = re.compile(r"error:\s+patch failed:\s+.+:\d+")
+_RETRYABLE_PATCH_DOES_NOT_APPLY_RE = re.compile(r"error:\s+.+:\s+patch does not apply")
+_END_PATCH_UNEXPECTED_MSGS = frozenset(
+    {
+        "Unexpected line inside unified diff hunk: '*** End Patch'",
+        "Unexpected line outside unified diff hunk: '*** End Patch'",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _PatchHunk:
+    old_target: str | None
+    new_target: str | None
+    leading_context: int
+    trailing_context: int
+    removed_lines: int
+
+    @property
+    def is_existing_file(self) -> bool:
+        return self.old_target != "/dev/null" and self.new_target != "/dev/null"
+
+    @property
+    def lacks_edge_context(self) -> bool:
+        return self.leading_context == 0 or self.trailing_context == 0
+
+
+def _parse_patch_hunks(patch_text: str) -> list[_PatchHunk]:
+    lines = _split_diff_lines(patch_text)
+    hunks: list[_PatchHunk] = []
+    old_target: str | None = None
+    new_target: str | None = None
+    idx = 0
+
+    while idx < len(lines):
+        hdr = lines[idx].removesuffix("\r")
+        match = _RECOUNT_HUNK_HEADER_RE.match(hdr)
+        if match is None:
+            if hdr.startswith("diff --git "):
+                old_target = None
+                new_target = None
+            elif hdr.startswith("--- "):
+                old_target = hdr[4:].split("\t", 1)[0].strip()
+                new_target = None
+            elif hdr.startswith("+++ "):
+                new_target = hdr[4:].split("\t", 1)[0].strip()
+            idx += 1
+            continue
+
+        orig_old_len = int(match.group(2)) if match.group(2) is not None else 1
+        orig_new_len = int(match.group(4)) if match.group(4) is not None else 1
+        idx += 1
+        exact = _try_consume_exact_hunk(lines, idx, orig_old_len, orig_new_len)
+        if exact is not None:
+            body, idx = exact
+        else:
+            old_rem = orig_old_len
+            new_rem = orig_new_len
+            body = []
+            while idx < len(lines):
+                body_line = lines[idx]
+                body_hdr = body_line.removesuffix("\r")
+                if _RECOUNT_HUNK_HEADER_RE.match(body_hdr) is not None or (
+                    not body_line.startswith((" ", "+", "-"))
+                    and _BARE_HUNK_RE.match(body_hdr.strip()) is not None
+                ):
+                    break
+                if _is_file_header_boundary(
+                    lines, idx, in_declared_hunk=(old_rem > 0 or new_rem > 0)
+                ):
+                    break
+                if body_line.startswith("-"):
+                    old_rem = max(old_rem - 1, 0)
+                elif body_line.startswith("+"):
+                    new_rem = max(new_rem - 1, 0)
+                elif body_line.startswith(" ") or body_hdr == "":
+                    old_rem = max(old_rem - 1, 0)
+                    new_rem = max(new_rem - 1, 0)
+                elif not body_hdr.startswith("\\ No newline"):
+                    break
+                body.append(body_line)
+                idx += 1
+
+        core = [ln for ln in body if not ln.removesuffix("\r").startswith("\\ No newline")]
+        if not core:
+            continue
+        leading = 0
+        for ln in core:
+            if ln.startswith(" ") or ln.removesuffix("\r") == "":
+                leading += 1
+            else:
+                break
+        trailing = 0
+        for ln in reversed(core):
+            if ln.startswith(" ") or ln.removesuffix("\r") == "":
+                trailing += 1
+            else:
+                break
+        removed = sum(1 for ln in core if ln.startswith("-"))
+        hunks.append(
+            _PatchHunk(
+                old_target=old_target,
+                new_target=new_target,
+                leading_context=leading,
+                trailing_context=trailing,
+                removed_lines=removed,
+            )
+        )
+
+    return hunks
+
+
+def has_zero_context_hunk(patch_text: str) -> bool:
+    return any(
+        hunk.is_existing_file and hunk.lacks_edge_context
+        for hunk in _parse_patch_hunks(patch_text)
+    )
+
+
+def can_retry_with_unidiff_zero(patch_text: str) -> bool:
+    edge_missing = [
+        hunk
+        for hunk in _parse_patch_hunks(patch_text)
+        if hunk.is_existing_file and hunk.lacks_edge_context
+    ]
+    return bool(edge_missing) and all(hunk.removed_lines >= 1 for hunk in edge_missing)
+
+
+def is_retryable_patch_apply_error(stderr: str) -> bool:
+    """Return True only when every non-empty git apply stderr line is a context mismatch."""
+    lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    saw_does_not_apply = False
+    for line in lines:
+        if _RETRYABLE_PATCH_DOES_NOT_APPLY_RE.fullmatch(line):
+            saw_does_not_apply = True
+        elif not _RETRYABLE_PATCH_FAILED_RE.fullmatch(line):
+            return False
+    return saw_does_not_apply
 
 
 def format_patch_error(patch_text: str, error: str | Exception) -> str:
     msg = str(error)
+    diff_lines = _split_diff_lines(patch_text)
     unprefixed = [
         ln.removesuffix("\r").strip()
-        for ln in _split_diff_lines(patch_text)
+        for ln in diff_lines
         if not ln.startswith((" ", "+", "-"))
     ]
-    if any(ln.startswith(_CODEX_PATCH_LINE_PREFIXES) for ln in unprefixed):
+    has_bare_hunk = any(
+        _BARE_HUNK_RE.match(ln) is not None and _RECOUNT_HUNK_HEADER_RE.match(ln) is None
+        for ln in unprefixed
+    )
+    codex_lines = [ln for ln in unprefixed if ln.startswith(_CODEX_PATCH_LINE_PREFIXES)]
+    if codex_lines:
+        non_empty = [
+            ln.removesuffix("\r").strip()
+            for ln in diff_lines
+            if ln.removesuffix("\r").strip()
+        ]
+        if (
+            codex_lines == ["*** End Patch"]
+            and non_empty
+            and non_empty[-1] == "*** End Patch"
+        ):
+            if has_bare_hunk:
+                return (
+                    f"{msg}\n"
+                    "Remove the trailing '*** End Patch' line and add line numbers "
+                    "to every hunk header.\n"
+                    f"{_UNIFIED_DIFF_EXAMPLE}"
+                )
+            if msg in _END_PATCH_UNEXPECTED_MSGS:
+                return (
+                    f"{msg}\n"
+                    "Remove only the trailing '*** End Patch' line and resubmit the unified diff.\n"
+                    f"{_UNIFIED_DIFF_EXAMPLE}"
+                )
         return f"{msg}\n{_UNIFIED_DIFF_EXAMPLE}"
-    if (
-        any(
-            _BARE_HUNK_RE.match(ln) is not None and _RECOUNT_HUNK_HEADER_RE.match(ln) is None
-            for ln in unprefixed
-        )
-        or "No valid patches in input" in msg
-    ):
+    if has_bare_hunk or "No valid patches in input" in msg:
         return (
             f"{msg}\nUnified diff hunk headers must include line numbers "
             "(e.g. '@@ -10,3 +10,3 @@'); use read_file first to get line numbers."
         )
+    apply_err = msg.removeprefix("git apply --check failed:\n")
+    if is_retryable_patch_apply_error(apply_err) and has_zero_context_hunk(patch_text):
+        return f"{msg}\n{_ZERO_CONTEXT_HINT}"
     return msg
 _ALLOWED_PATCH_MODES = frozenset({"100644", "100755"})
 _MODE_HEADER_RE = re.compile(
