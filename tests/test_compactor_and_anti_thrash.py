@@ -2648,3 +2648,61 @@ def test_compactor_pin_total_chars_cap_zero_disables_pinning(tmp_path: Path) -> 
     )
 
     assert _tool_output(state, "r1").startswith(FOLDED_MARKER)
+
+
+def test_compactor_keeps_negative_delta_short_read_at_total_cap(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    short_read = "# a (lines 1-1 of 1)\n1: x"
+    messages: list[Message] = [Message(role="user", content="P" * 47_937)]
+    messages.extend(_make_turn_pair("r_old", "read_file", {"path": "src/a.py"}, short_read))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    assert sum(len(m.content) for m in messages) == 47_974
+    state = _make_state(turn=11, messages=messages)
+
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output=""),
+    )
+
+    r_old_out = _tool_output(state, "r_old")
+    assert not r_old_out.startswith(FOLDED_MARKER)
+    assert len(r_old_out) == 25
+    total_chars = sum(len(m.content) for m in state.messages)
+    assert total_chars == 47_974
+    assert total_chars <= 48_000
+
+
+def test_compactor_eviction_skips_negative_delta_oldest_pin(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="P" * 47_832)]
+    messages.extend(_make_turn_pair("r_old", "read_file", {"path": "src/a.py"}, "x"))
+    messages.extend(_make_turn_pair("r_new", "read_file", {"path": "src/b.py"}, "B" * 1_000))
+    messages.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    messages.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    state = _make_state(turn=11, messages=messages)
+
+    tc = ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"})
+    res = ToolResult(tool_call_id="s11", name="run_sql_readonly", output="")
+    compactor.on_post_tool_use(state, tc, res)
+
+    r_old_out = _tool_output(state, "r_old")
+    assert not r_old_out.startswith(FOLDED_MARKER)
+    assert len(r_old_out) == 1
+    assert _tool_output(state, "r_new").startswith(FOLDED_MARKER)
+    total_chars = sum(len(m.content) for m in state.messages)
+    assert total_chars == 47_959
+    assert total_chars <= 48_000
+
+    first_messages = [m.model_copy(deep=True) for m in state.messages]
+    first_meta = json.loads(json.dumps(state.metadata))
+    compactor.on_post_tool_use(state, tc, res)
+    assert state.messages == first_messages
+    assert state.metadata == first_meta
