@@ -270,6 +270,28 @@ class PolicyRbacHook(PreToolUseHook):
                 return True
         return False
 
+    @staticmethod
+    def _targets_raw_sample_manifest(raw_path: str, rel_path: str | None) -> bool:
+        candidates = [raw_path.replace("\\", "/")]
+        if rel_path is not None:
+            candidates.append(rel_path)
+        for cand in candidates:
+            parts = [p.strip().lower() for p in cand.split("/") if p and p != "."]
+            if "raw_sample_manifest.json" in parts:
+                return True
+        return False
+
+    @staticmethod
+    def _targets_incidents_dir(raw_path: str, rel_path: str | None) -> bool:
+        candidates = [raw_path.replace("\\", "/")]
+        if rel_path is not None:
+            candidates.append(rel_path)
+        for cand in candidates:
+            parts = [p.strip().lower() for p in cand.split("/") if p and p != "."]
+            if "incidents" in parts:
+                return True
+        return False
+
     def _check_read_or_grep(
         self,
         role: str,
@@ -303,6 +325,16 @@ class PolicyRbacHook(PreToolUseHook):
                     if resolved_skill == ws_resolved
                     else resolved_skill.relative_to(ws_resolved).as_posix()
                 )
+                if role_policy.sql_scope != "all_layers" and self._targets_raw_sample_manifest(
+                    raw_path, skill_rel
+                ):
+                    return PreToolDecision(
+                        action="block",
+                        reason=(
+                            f"Role {role!r} with sql_scope={role_policy.sql_scope!r} is not "
+                            f"allowed to read raw sample manifest ({raw_path!r})."
+                        ),
+                    )
                 if not role_policy.allow_read_spark_event_logs and self._targets_spark_event_log(
                     skill_rel, None
                 ):
@@ -312,7 +344,7 @@ class PolicyRbacHook(PreToolUseHook):
                     )
             return PreToolDecision(action="allow")
 
-        if role_policy.allow_read_spark_event_logs:
+        if role_policy.allow_read_spark_event_logs and role_policy.sql_scope == "all_layers":
             if self.workspace_dir is not None:
                 try:
                     rel_allowed = self._resolve_relative_path(raw_path, allow_dot=allow_dot)
@@ -340,8 +372,21 @@ class PolicyRbacHook(PreToolUseHook):
             try:
                 rel_path = self._resolve_relative_path(raw_path, allow_dot=allow_dot)
             except PermissionError as exc:
+                if role_policy.sql_scope != "all_layers" and (
+                    self._targets_raw_sample_manifest(raw_path, None)
+                    or (tool_name == "grep_search" and self._targets_incidents_dir(raw_path, None))
+                ):
+                    return PreToolDecision(
+                        action="block",
+                        reason=(
+                            f"Role {role!r} with sql_scope={role_policy.sql_scope!r} is not "
+                            f"allowed to read raw sample manifest ({raw_path!r})."
+                        ),
+                    )
                 # Even an external path like /tmp/spark-events/... is reported clearly.
-                if self._targets_spark_event_log(raw_path, None):
+                if not role_policy.allow_read_spark_event_logs and self._targets_spark_event_log(
+                    raw_path, None
+                ):
                     return PreToolDecision(
                         action="block",
                         reason=f"Role {role!r} is not allowed to read Spark event logs ({raw_path!r}).",
@@ -353,7 +398,9 @@ class PolicyRbacHook(PreToolUseHook):
             ws_resolved = self.workspace_dir.resolve()
             candidate = (ws_resolved if rel_path == "." else (ws_resolved / rel_path)).resolve()
             if not candidate.is_relative_to(ws_resolved):
-                if self._targets_spark_event_log(candidate.as_posix(), None):
+                if not role_policy.allow_read_spark_event_logs and self._targets_spark_event_log(
+                    candidate.as_posix(), None
+                ):
                     return PreToolDecision(
                         action="block",
                         reason=f"Role {role!r} is not allowed to read Spark event logs ({raw_path!r}).",
@@ -373,8 +420,30 @@ class PolicyRbacHook(PreToolUseHook):
             if Path(raw_path.strip()).is_absolute() and rel_path is not None
             else raw_path
         )
-        if self._targets_spark_event_log(raw_check, rel_path) or (
-            resolved_rel is not None and self._targets_spark_event_log(resolved_rel, None)
+        if role_policy.sql_scope != "all_layers" and (
+            self._targets_raw_sample_manifest(raw_check, rel_path)
+            or (resolved_rel is not None and self._targets_raw_sample_manifest(resolved_rel, None))
+            or (
+                tool_name == "grep_search"
+                and (
+                    self._targets_incidents_dir(raw_check, rel_path)
+                    or (
+                        resolved_rel is not None
+                        and self._targets_incidents_dir(resolved_rel, None)
+                    )
+                )
+            )
+        ):
+            return PreToolDecision(
+                action="block",
+                reason=(
+                    f"Role {role!r} with sql_scope={role_policy.sql_scope!r} is not "
+                    f"allowed to read raw sample manifest ({raw_path!r})."
+                ),
+            )
+        if not role_policy.allow_read_spark_event_logs and (
+            self._targets_spark_event_log(raw_check, rel_path)
+            or (resolved_rel is not None and self._targets_spark_event_log(resolved_rel, None))
         ):
             return PreToolDecision(
                 action="block",
@@ -400,6 +469,19 @@ class PolicyRbacHook(PreToolUseHook):
                 targets.append(rel)
         return targets
 
+    @staticmethod
+    def _targets_manifest_or_incidents_git_arg(arg: str) -> bool:
+        stripped_magic = re.sub(r"^:\([^)]*\)", "", arg.strip())
+        for candidate in (arg, stripped_magic):
+            parts = [
+                part.strip().lower()
+                for part in re.split(r"[/\\:=]", candidate)
+                if part.strip() and part.strip() != "."
+            ]
+            if "raw_sample_manifest.json" in parts or "incidents" in parts:
+                return True
+        return False
+
     def _check_git_inspect(
         self, role: str, role_policy: RolePolicy, arguments: dict[str, Any]
     ) -> PreToolDecision:
@@ -417,6 +499,16 @@ class PolicyRbacHook(PreToolUseHook):
                 return PreToolDecision(
                     action="block",
                     reason=f"git_inspect path outside workspace is forbidden: {arg!r}",
+                )
+            if role_policy.sql_scope != "all_layers" and self._targets_manifest_or_incidents_git_arg(
+                arg
+            ):
+                return PreToolDecision(
+                    action="block",
+                    reason=(
+                        f"Role {role!r} with sql_scope={role_policy.sql_scope!r} cannot "
+                        f"inspect raw sample manifest or incidents via git ({arg!r})."
+                    ),
                 )
             if not role_policy.allow_read_spark_event_logs and self._targets_spark_event_log(
                 arg, None
