@@ -289,8 +289,8 @@ def _select_pinned_read_indices(
         return _normalize_pinned_path(raw_path, workspace_root) or None
 
     last_patch_idx: dict[str, int] = {}
-    if not patched_before:
-        for idx in range(prefix_end, len(messages)):
+    legacy_end = min(min(patched_before.values()), len(messages)) if patched_before else len(messages)
+    for idx in range(prefix_end, legacy_end):
             msg = messages[idx]
             if msg.role == "tool" and msg.tool_name == "apply_patch":
                 for patched_path in _extract_applied_patch_paths(msg.content):

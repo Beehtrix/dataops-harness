@@ -2543,3 +2543,34 @@ def test_normalize_pinned_path_resolves_symlinked_workspace_root(tmp_path: Path)
 
     assert _normalize_pinned_path("models/a.sql", link_ws) == "models/a.sql"
     assert _normalize_pinned_path("../escape.py", link_ws) == ""
+
+
+def test_compactor_mid_run_legacy_checkpoint_still_unpins_after_new_patch(tmp_path: Path) -> None:
+    compactor = ContextCompactorHook(workspace_root=tmp_path)
+    msgs = [
+        Message(role="system", content="sys"),
+        Message(role="user", content="inc"),
+        Message(role="assistant", tool_calls=[ToolCall(id="r1", name="read_file", arguments={"path": "models/a.sql"})]),
+        Message(role="tool", tool_call_id="r1", tool_name="read_file", content="# models/a.sql (lines 1-1 of 1)\n1: SELECT 1"),
+        Message(role="assistant", tool_calls=[ToolCall(id="p1", name="apply_patch", arguments={"patch": "p"})]),
+        Message(role="tool", tool_call_id="p1", tool_name="apply_patch", content="Applied patch to: models/a.sql"),
+        Message(role="assistant", tool_calls=[ToolCall(id="r2", name="read_file", arguments={"path": "models/b.sql"})]),
+        Message(role="tool", tool_call_id="r2", tool_name="read_file", content="# models/b.sql (lines 1-1 of 1)\n1: SELECT 2"),
+    ]
+    for i in range(3, 11):
+        msgs.append(Message(role="assistant", tool_calls=[ToolCall(id=f"q{i}", name="run_sql_readonly", arguments={"sql": f"SELECT {i}"})]))
+        msgs.append(Message(role="tool", tool_call_id=f"q{i}", tool_name="run_sql_readonly", content=f"row {i}"))
+    msgs.append(Message(role="assistant", tool_calls=[ToolCall(id="p2", name="apply_patch", arguments={"patch": "p2"})]))
+    state = _make_state(turn=11, messages=msgs)
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="p2", name="apply_patch", arguments={"patch": "p2"}),
+        ToolResult(
+            tool_call_id="p2",
+            name="apply_patch",
+            output="Applied patch to: models/b.sql",
+            metadata={"patched_files": ["models/b.sql"]},
+        ),
+    )
+    assert state.messages[3].content.startswith(FOLDED_MARKER)
+    assert state.messages[7].content.startswith(FOLDED_MARKER)
