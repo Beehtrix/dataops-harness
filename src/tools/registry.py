@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -173,6 +174,33 @@ def _has_catastrophic_quantifier(pattern: str) -> bool:
             continue
         index += 1
     return False
+
+
+def _render_sql_result_json(data: dict[str, Any], *, ensure_ascii: bool) -> str:
+    rows = data.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return json.dumps(data, ensure_ascii=ensure_ascii, separators=(",", ":"))
+    meta_parts = [
+        f"{json.dumps(key, ensure_ascii=ensure_ascii)}:"
+        f"{json.dumps(value, ensure_ascii=ensure_ascii, separators=(',', ':'))}"
+        for key, value in data.items()
+        if key != "rows"
+    ]
+    prefix = "{" + (",".join(meta_parts) + "," if meta_parts else "") + '"rows":[\n'
+    row_lines = ",\n".join(
+        json.dumps(row, ensure_ascii=ensure_ascii, separators=(",", ":")) for row in rows
+    )
+    return f"{prefix}{row_lines}\n]}}"
+
+
+def _format_sql_result_json(res: Any) -> str:
+    data = res.model_dump(mode="json")
+    rendered = _render_sql_result_json(data, ensure_ascii=False)
+    try:
+        rendered.encode("utf-8")
+    except UnicodeEncodeError:
+        return _render_sql_result_json(data, ensure_ascii=True)
+    return rendered
 
 
 class ToolRegistry:
@@ -582,7 +610,7 @@ class ToolRegistry:
             return ToolResult(
                 tool_call_id="",
                 name="run_sql_readonly",
-                output=res.model_dump_json(indent=2),
+                output=_format_sql_result_json(res),
             )
         if engine == "clickhouse":
             adapter = self.storage_adapter
@@ -597,7 +625,7 @@ class ToolRegistry:
             return ToolResult(
                 tool_call_id="",
                 name="run_sql_readonly",
-                output=res.model_dump_json(indent=2),
+                output=_format_sql_result_json(res),
             )
         if engine == "postgres":
             adapter = self.storage_adapter
@@ -612,7 +640,7 @@ class ToolRegistry:
             return ToolResult(
                 tool_call_id="",
                 name="run_sql_readonly",
-                output=res.model_dump_json(indent=2),
+                output=_format_sql_result_json(res),
             )
         if engine == "spark":
             return self._run_spark_readonly_sql(sql)
@@ -880,10 +908,16 @@ class ToolRegistry:
                 is_error=True,
             )
 
+        output = f"Applied patch to: {', '.join(targets)}"
+        if validated.stripped_end_patch_trailer:
+            output += (
+                "\nNote: stripped standalone trailing '*** End Patch' line; "
+                "omit Codex markers in unified diffs."
+            )
         return ToolResult(
             tool_call_id="",
             name="apply_patch",
-            output=f"Applied patch to: {', '.join(targets)}",
+            output=output,
             metadata={"patched_files": targets},
         )
 

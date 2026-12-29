@@ -39,6 +39,7 @@ class ValidatedPatch:
     targets: tuple[str, ...]
     patch_text: str
     recounted_hunks: int
+    stripped_end_patch_trailer: bool = False
 _UNIFIED_DIFF_EXAMPLE = (
     "Use standard unified diff format (not '*** Begin Patch' / '*** End Patch'), "
     "with line numbers on every hunk header, e.g.:\n"
@@ -451,16 +452,21 @@ def extract_raw_patch_paths(patch_text: str) -> list[str]:
         pending_diff_line = None
         block_has_explicit_headers = False
 
-    for line in _split_diff_lines(patch_text):
+    lines = _split_diff_lines(patch_text)
+    for idx, line in enumerate(lines):
         if old_rem > 0 or new_rem > 0:
-            if line.startswith("-"):
-                old_rem = max(old_rem - 1, 0)
-            elif line.startswith("+"):
-                new_rem = max(new_rem - 1, 0)
-            elif not line.startswith("\\ No newline"):
-                old_rem = max(old_rem - 1, 0)
-                new_rem = max(new_rem - 1, 0)
-            continue
+            if _starts_file_header_before_hunk(lines, idx):
+                old_rem = 0
+                new_rem = 0
+            else:
+                if line.startswith("-"):
+                    old_rem = max(old_rem - 1, 0)
+                elif line.startswith("+"):
+                    new_rem = max(new_rem - 1, 0)
+                elif not line.startswith("\\ No newline"):
+                    old_rem = max(old_rem - 1, 0)
+                    new_rem = max(new_rem - 1, 0)
+                continue
 
         hdr = line.removesuffix("\r")
         hunk_match = _HUNK_HEADER_RE.match(hdr)
@@ -667,6 +673,68 @@ def _is_file_header_boundary(lines: list[str], idx: int, *, in_declared_hunk: bo
     )
 
 
+_GIT_RENAME_META_PREFIXES = (
+    "similarity index ",
+    "dissimilarity index ",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+    "index ",
+    "old mode ",
+    "new mode ",
+)
+
+
+def _has_matching_git_rename_header(
+    lines: list[str], idx: int, old_path: str, new_path: str
+) -> bool:
+    saw_from = False
+    saw_to = False
+    pos = idx - 1
+    while pos >= 0:
+        hdr = lines[pos].removesuffix("\r")
+        if hdr == f"diff --git a/{old_path} b/{new_path}":
+            return saw_from and saw_to
+        if hdr == f"rename from {old_path}":
+            saw_from = True
+        elif hdr == f"rename to {new_path}":
+            saw_to = True
+        elif not hdr.startswith(_GIT_RENAME_META_PREFIXES):
+            return False
+        pos -= 1
+    return False
+
+
+def _starts_file_header_before_hunk(lines: list[str], idx: int) -> bool:
+    if idx + 2 >= len(lines):
+        return False
+    old_hdr = lines[idx].removesuffix("\r").split("\t", 1)[0]
+    new_hdr = lines[idx + 1].removesuffix("\r").split("\t", 1)[0]
+    nxt_hdr = lines[idx + 2].removesuffix("\r")
+    if (
+        _RECOUNT_HUNK_HEADER_RE.match(nxt_hdr) is None
+        and _BARE_HUNK_RE.match(nxt_hdr.strip()) is None
+    ):
+        return False
+    if old_hdr == "--- /dev/null" and new_hdr.startswith("+++ b/") and len(new_hdr) > 6:
+        return True
+    if old_hdr.startswith("--- a/") and len(old_hdr) > 6 and new_hdr == "+++ /dev/null":
+        return True
+    if (
+        old_hdr.startswith("--- a/")
+        and len(old_hdr) > 6
+        and new_hdr.startswith("+++ b/")
+        and len(new_hdr) > 6
+    ):
+        old_path = old_hdr[6:]
+        new_path = new_hdr[6:]
+        if old_path == new_path:
+            return True
+        return _has_matching_git_rename_header(lines, idx, old_path, new_path)
+    return False
+
+
 def _try_consume_exact_hunk(
     lines: list[str], start_idx: int, orig_old_len: int, orig_new_len: int
 ) -> tuple[list[str], int] | None:
@@ -709,6 +777,12 @@ def _try_consume_exact_hunk(
             or _is_file_header_boundary(lines, idx, in_declared_hunk=False)
         ):
             return None
+    if (
+        len(body) >= 2
+        and idx < len(lines)
+        and _starts_file_header_before_hunk([body[-2], body[-1], lines[idx]], 0)
+    ):
+        return None
     if not body:
         return None
     return body, idx
@@ -874,13 +948,48 @@ def _recount_unified_diff_hunks(patch_text: str) -> tuple[str, int, bool]:
     return rebuilt, recounted_hunks, missing_hunk
 
 
+def strip_standalone_trailing_end_patch(patch_text: str) -> tuple[str, bool]:
+    lines = _split_diff_lines(patch_text)
+    unprefixed = [ln for ln in lines if not ln.startswith((" ", "+", "-"))]
+    codex_lines = [
+        ln.removesuffix("\r").strip()
+        for ln in unprefixed
+        if ln.removesuffix("\r").strip().startswith(_CODEX_PATCH_LINE_PREFIXES)
+    ]
+    has_bare_hunk = any(
+        _BARE_HUNK_RE.match(ln.removesuffix("\r").strip()) is not None
+        and _RECOUNT_HUNK_HEADER_RE.match(ln.removesuffix("\r")) is None
+        for ln in unprefixed
+    )
+    last_non_empty = next(
+        (
+            idx
+            for idx in range(len(lines) - 1, -1, -1)
+            if lines[idx].removesuffix("\r").strip() != ""
+        ),
+        None,
+    )
+    if (
+        codex_lines != ["*** End Patch"]
+        or has_bare_hunk
+        or last_non_empty is None
+        or lines[last_non_empty].removesuffix("\r").strip() != "*** End Patch"
+    ):
+        return patch_text, False
+    kept = lines[:last_non_empty]
+    if not kept:
+        return patch_text, False
+    return "\n".join(kept) + "\n", True
+
+
 def normalize_and_recount_unified_diff(
     patch_text: str,
     *,
     validate_targets: Callable[[str], list[str]],
 ) -> ValidatedPatch:
     original_targets = validate_targets(patch_text)
-    header_normalized = normalize_unified_diff_headers(patch_text)
+    cleaned_patch, stripped_end_patch = strip_standalone_trailing_end_patch(patch_text)
+    header_normalized = normalize_unified_diff_headers(cleaned_patch)
     header_targets = validate_targets(header_normalized)
     if set(header_targets) != set(original_targets):
         raise PermissionError("Unified diff target set changed after header normalization.")
@@ -896,6 +1005,7 @@ def normalize_and_recount_unified_diff(
         targets=tuple(original_targets),
         patch_text=recounted_patch,
         recounted_hunks=recounted_hunks,
+        stripped_end_patch_trailer=stripped_end_patch,
     )
 
 
