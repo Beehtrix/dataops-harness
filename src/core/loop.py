@@ -293,7 +293,9 @@ class HarnessLoop:
             },
         ) as run_span:
             try:
-                consecutive_empty_turns = 0
+                consecutive_empty_turns = int(
+                    state.metadata.get("consecutive_empty_turns", 0) or 0
+                )
                 while state.status == "RUNNING":
                     if state.turn >= state.max_turns:
                         state.status = "ABORTED_BUDGET"
@@ -356,6 +358,9 @@ class HarnessLoop:
                                 if self._check_non_tool_turn_budget(state, store):
                                     return state
                                 consecutive_empty_turns += 1
+                                state.metadata["consecutive_empty_turns"] = (
+                                    consecutive_empty_turns
+                                )
                                 if state.turn >= state.max_turns:
                                     continue
                                 if consecutive_empty_turns > _MAX_CONSECUTIVE_EMPTY_TURNS:
@@ -397,6 +402,7 @@ class HarnessLoop:
                                 continue
 
                             consecutive_empty_turns = 0
+                            state.metadata.pop("consecutive_empty_turns", None)
                             state.messages.append(
                                 Message(
                                     role="assistant",
