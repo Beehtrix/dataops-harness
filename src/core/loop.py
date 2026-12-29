@@ -28,6 +28,9 @@ DEFAULT_STATIC_PROMPT = (
     "the six orthogonal tools, verify fixes via evidence, and output a structured RCA."
 )
 
+_TRUNCATED_STOP_REASONS = frozenset({"length", "max_tokens", "incomplete"})
+_MAX_CONSECUTIVE_EMPTY_TURNS = 2
+
 
 class HarnessLoop:
     """Minimal Observe -> Act -> Verify single-loop runtime with local checkpointing."""
@@ -250,6 +253,25 @@ class HarnessLoop:
                 tool_span.set_status("ERROR", err_msg)
             return raw_result, final_result, injected, abort_status, abort_reason
 
+    def _check_non_tool_turn_budget(
+        self, state: RunState, store: CheckpointStore
+    ) -> bool:
+        """Abort with ABORTED_BUDGET when a post-tool hook reports an exhausted turn budget."""
+        for hook in self.hooks.post_tool_hooks:
+            turn_budget_fn = getattr(hook, "check_turn_budget", None)
+            if callable(turn_budget_fn):
+                budget_reason = turn_budget_fn(state)
+                if budget_reason:
+                    state.status = "ABORTED_BUDGET"
+                    state.metadata["abort_reason"] = budget_reason
+                    store.append(
+                        "run_aborted_budget",
+                        state,
+                        detail={"reason": budget_reason},
+                    )
+                    return True
+        return False
+
     def _execute_loop(self, state: RunState, store: CheckpointStore) -> RunState:
         tool_defs = self.tool_registry.definitions()
         exporter = self._resolve_exporter(state.run_id)
@@ -271,6 +293,7 @@ class HarnessLoop:
             },
         ) as run_span:
             try:
+                consecutive_empty_turns = 0
                 while state.status == "RUNNING":
                     if state.turn >= state.max_turns:
                         state.status = "ABORTED_BUDGET"
@@ -329,6 +352,51 @@ class HarnessLoop:
                             state.turn += 1
                             turn_span.set_attribute("turn", state.turn)
                             state.usage.add(response.usage)
+                            if not response.tool_calls and not response.content.strip():
+                                if self._check_non_tool_turn_budget(state, store):
+                                    return state
+                                consecutive_empty_turns += 1
+                                if state.turn >= state.max_turns:
+                                    continue
+                                if consecutive_empty_turns > _MAX_CONSECUTIVE_EMPTY_TURNS:
+                                    reason = (
+                                        "Repeated empty model responses "
+                                        f"({consecutive_empty_turns} consecutive turns; "
+                                        f"last stop_reason={response.stop_reason})."
+                                    )
+                                    state.status = "ABORTED_BUDGET"
+                                    state.metadata["abort_reason"] = reason
+                                    store.append(
+                                        "run_aborted_budget",
+                                        state,
+                                        detail={"reason": reason},
+                                    )
+                                    return state
+                                if response.stop_reason in _TRUNCATED_STOP_REASONS:
+                                    nudge = (
+                                        "[System Notice] Your previous turn hit the output "
+                                        "token limit before emitting a tool call or final "
+                                        "answer. Keep reasoning concise and invoke the next "
+                                        "tool or output your final response directly."
+                                    )
+                                else:
+                                    nudge = (
+                                        "[System Notice] Your previous turn returned an empty "
+                                        "response with no tool call or final answer. Invoke "
+                                        "the next tool or output your final response directly."
+                                    )
+                                state.messages.append(Message(role="user", content=nudge))
+                                store.append(
+                                    "empty_response_retry",
+                                    state,
+                                    detail={
+                                        "stop_reason": response.stop_reason,
+                                        "consecutive_empty_turns": consecutive_empty_turns,
+                                    },
+                                )
+                                continue
+
+                            consecutive_empty_turns = 0
                             state.messages.append(
                                 Message(
                                     role="assistant",
@@ -397,19 +465,8 @@ class HarnessLoop:
                                 )
                                 continue
 
-                            for hook in self.hooks.post_tool_hooks:
-                                turn_budget_fn = getattr(hook, "check_turn_budget", None)
-                                if callable(turn_budget_fn):
-                                    budget_reason = turn_budget_fn(state)
-                                    if budget_reason:
-                                        state.status = "ABORTED_BUDGET"
-                                        state.metadata["abort_reason"] = budget_reason
-                                        store.append(
-                                            "run_aborted_budget",
-                                            state,
-                                            detail={"reason": budget_reason},
-                                        )
-                                        return state
+                            if self._check_non_tool_turn_budget(state, store):
+                                return state
 
                             with start_span(
                                 exporter,
