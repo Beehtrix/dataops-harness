@@ -1328,3 +1328,139 @@ def test_harness_loop_resets_consecutive_empty_turn_counter_after_tool_call(
         if ev["event_type"] == "empty_response_retry"
     ]
     assert retry_counts == [1, 2, 1, 2]
+
+
+def test_harness_loop_persists_consecutive_empty_turns_across_crash_resume(
+    tmp_path: Path,
+) -> None:
+    """Consecutive empty-turn count survives crash/resume and clears on non-empty output."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("evidence\n", encoding="utf-8")
+    runs_dir = tmp_path / "runs"
+    registry = ToolRegistry(workspace_dir=ws)
+    incident = IncidentInput(
+        incident_id="INC-EMPTY-CRASH",
+        title="Empty crash resume",
+        summary="Persist consecutive empty turn count across crash and resume.",
+    )
+
+    def interrupt_after_empty() -> FakeReplayModelAdapter:
+        calls = 0
+
+        def _script(_req: TurnRequest) -> TurnResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return TurnResponse(content="", tool_calls=[], stop_reason="length")
+            raise KeyboardInterrupt("simulated mid-LLM-call crash")
+
+        return FakeReplayModelAdapter(_script)
+
+    # 1. Crash mid-LLM-call after 1 empty turn, then resume with more empty turns.
+    first_loop = HarnessLoop(
+        model_adapter=interrupt_after_empty(),
+        tool_registry=registry,
+        runs_dir=runs_dir,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        first_loop.run(incident, UserContext(role="de"), run_id="crash-empty", max_turns=10)
+
+    crashed = CheckpointStore(runs_dir, "crash-empty").load_latest()
+    assert crashed.status == "RUNNING"
+    assert crashed.turn == 1
+    crash_events = CheckpointStore(runs_dir, "crash-empty").read_events()
+    assert [
+        ev["detail"]["consecutive_empty_turns"]
+        for ev in crash_events
+        if ev["event_type"] == "empty_response_retry"
+    ] == [1]
+
+    resumed_loop = HarnessLoop(
+        model_adapter=FakeReplayModelAdapter(
+            [
+                TurnResponse(content="", tool_calls=[], stop_reason="length"),
+                TurnResponse(content="", tool_calls=[], stop_reason="length"),
+                TurnResponse(content="", tool_calls=[], stop_reason="length"),
+                TurnResponse(content="", tool_calls=[], stop_reason="length"),
+                TurnResponse(content="Should never be reached."),
+            ]
+        ),
+        tool_registry=registry,
+        runs_dir=runs_dir,
+    )
+    st = resumed_loop.resume("crash-empty")
+
+    assert st.status == "ABORTED_BUDGET"
+    assert st.turn == 3
+    assert "Repeated empty model responses (3 consecutive turns" in str(
+        st.metadata.get("abort_reason", "")
+    )
+    events = CheckpointStore(runs_dir, "crash-empty").read_events()
+    retry_counts = [
+        ev["detail"]["consecutive_empty_turns"]
+        for ev in events
+        if ev["event_type"] == "empty_response_retry"
+    ]
+    nudges = sum(
+        1 for m in st.messages if m.role == "user" and "[System Notice]" in m.content
+    )
+    assert retry_counts == [1, 2]
+    assert nudges == 2
+
+    # 2. A non-empty response between crash and later empty turns clears the persisted count.
+    reset_first_loop = HarnessLoop(
+        model_adapter=interrupt_after_empty(),
+        tool_registry=registry,
+        runs_dir=runs_dir,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        reset_first_loop.run(
+            incident, UserContext(role="de"), run_id="crash-empty-reset", max_turns=10
+        )
+
+    tool_calls = 0
+
+    def _tool_then_interrupt(_req: TurnRequest) -> TurnResponse:
+        nonlocal tool_calls
+        tool_calls += 1
+        if tool_calls == 1:
+            return TurnResponse(
+                tool_calls=[ToolCall(id="t1", name="read_file", arguments={"path": "a.txt"})]
+            )
+        raise KeyboardInterrupt("simulated crash after non-empty turn")
+
+    reset_tool_loop = HarnessLoop(
+        model_adapter=FakeReplayModelAdapter(_tool_then_interrupt),
+        tool_registry=registry,
+        runs_dir=runs_dir,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        reset_tool_loop.resume("crash-empty-reset")
+
+    after_tool_crash = CheckpointStore(runs_dir, "crash-empty-reset").load_latest()
+    assert after_tool_crash.status == "RUNNING"
+    assert after_tool_crash.turn == 2
+    assert not after_tool_crash.metadata.get("consecutive_empty_turns")
+
+    reset_final_loop = HarnessLoop(
+        model_adapter=FakeReplayModelAdapter(
+            [
+                TurnResponse(content="", tool_calls=[], stop_reason="length"),
+                TurnResponse(content="", tool_calls=[], stop_reason="length"),
+                TurnResponse(content="Recovered after non-empty reset."),
+            ]
+        ),
+        tool_registry=registry,
+        runs_dir=runs_dir,
+    )
+    reset_state = reset_final_loop.resume("crash-empty-reset")
+    assert reset_state.status == "AWAITING_APPROVAL"
+    assert reset_state.turn == 5
+    assert not reset_state.metadata.get("consecutive_empty_turns")
+    reset_events = CheckpointStore(runs_dir, "crash-empty-reset").read_events()
+    assert [
+        ev["detail"]["consecutive_empty_turns"]
+        for ev in reset_events
+        if ev["event_type"] == "empty_response_retry"
+    ] == [1, 1, 2]
