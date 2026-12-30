@@ -351,6 +351,16 @@ def _select_pinned_read_indices(
         else:
             primary_positive.append((idx, msg_len, delta))
 
+    incident_non_negative: list[tuple[int, int, int]] = []
+    for idx, msg_len, delta in incidents:
+        if delta < 0:
+            if used_chars + msg_len <= max_chars:
+                selected.append((idx, delta))
+                used_chars += msg_len
+                projected_total += delta
+        else:
+            incident_non_negative.append((idx, msg_len, delta))
+
     primary_slots = 0
     overflow_small: list[tuple[int, int, int]] = []
     for idx, msg_len, delta in primary_positive:
@@ -369,7 +379,7 @@ def _select_pinned_read_indices(
             projected_total += delta
 
     inc_slots = max(max_files - len(selected), 0)
-    for idx, msg_len, delta in incidents:
+    for idx, msg_len, delta in incident_non_negative:
         if inc_slots <= 0:
             break
         if used_chars + msg_len <= max_chars:
