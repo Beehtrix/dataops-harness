@@ -341,51 +341,46 @@ def _select_pinned_read_indices(
     used_chars = 0
     projected_total = projected_base_chars
 
-    primary_positive: list[tuple[int, int, int]] = []
-    for idx, msg_len, delta in primary:
-        if delta <= 0:
-            if used_chars + msg_len <= max_chars:
-                selected.append((idx, delta))
-                used_chars += msg_len
-                projected_total += delta
-        else:
-            primary_positive.append((idx, msg_len, delta))
+    def _try_pin(idx: int, msg_len: int, delta: int) -> bool:
+        nonlocal used_chars, projected_total
+        if used_chars + msg_len > max_chars:
+            return False
+        selected.append((idx, delta))
+        used_chars += msg_len
+        projected_total += delta
+        return True
 
-    incident_non_negative: list[tuple[int, int, int]] = []
-    for idx, msg_len, delta in incidents:
-        if delta < 0:
-            if used_chars + msg_len <= max_chars:
-                selected.append((idx, delta))
-                used_chars += msg_len
-                projected_total += delta
-        else:
-            incident_non_negative.append((idx, msg_len, delta))
+    primary_negative = [entry for entry in primary if entry[2] < 0]
+    primary_zero = [entry for entry in primary if entry[2] == 0]
+    primary_positive = [entry for entry in primary if entry[2] > 0]
+    incident_negative = [entry for entry in incidents if entry[2] < 0]
+    incident_non_negative = [entry for entry in incidents if entry[2] >= 0]
+
+    for idx, msg_len, delta in primary_negative:
+        _try_pin(idx, msg_len, delta)
 
     primary_slots = 0
     overflow_small: list[tuple[int, int, int]] = []
     for idx, msg_len, delta in primary_positive:
-        if primary_slots < max_files and used_chars + msg_len <= max_chars:
-            selected.append((idx, delta))
-            used_chars += msg_len
-            projected_total += delta
+        if primary_slots < max_files and _try_pin(idx, msg_len, delta):
             primary_slots += 1
         elif msg_len <= _SMALL_PIN_MAX_CHARS:
             overflow_small.append((idx, msg_len, delta))
 
     for idx, msg_len, delta in overflow_small:
-        if used_chars + msg_len <= max_chars:
-            selected.append((idx, delta))
-            used_chars += msg_len
-            projected_total += delta
+        _try_pin(idx, msg_len, delta)
+
+    for idx, msg_len, delta in incident_negative:
+        _try_pin(idx, msg_len, delta)
+
+    for idx, msg_len, delta in primary_zero:
+        _try_pin(idx, msg_len, delta)
 
     inc_slots = max(max_files - len(selected), 0)
     for idx, msg_len, delta in incident_non_negative:
         if inc_slots <= 0:
             break
-        if used_chars + msg_len <= max_chars:
-            selected.append((idx, delta))
-            used_chars += msg_len
-            projected_total += delta
+        if _try_pin(idx, msg_len, delta):
             inc_slots -= 1
 
     min_achievable_total = projected_base_chars + sum(
