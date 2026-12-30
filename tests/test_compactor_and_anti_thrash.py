@@ -2062,7 +2062,7 @@ def test_compactor_pin_caps_and_emergency_cost_ratio_force_folding(tmp_path: Pat
 
     msgs_files: list[Message] = [Message(role="user", content="Investigate")]
     for idx in range(1, 13):
-        msgs_files.extend(_make_turn_pair(f"f{idx}", "read_file", {"path": f"f{idx}.py"}, f"code {idx}"))
+        msgs_files.extend(_make_turn_pair(f"f{idx}", "read_file", {"path": f"f{idx}.py"}, f"code {idx}\n" + ("x" * 700)))
     msgs_files.extend(_make_turn_pair("s13", "run_sql_readonly", {"sql": "SELECT 13"}, "res 13"))
     msgs_files.extend(_make_turn_pair("s14", "run_sql_readonly", {"sql": "SELECT 14"}, "res 14"))
     st_files = _make_state(turn=14, messages=msgs_files)

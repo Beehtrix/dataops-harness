@@ -15,6 +15,7 @@ from src.hooks.anti_thrash import invalidate_folded_signatures, pair_tool_calls_
 from src.hooks.base import PostToolDecision, PostToolUseHook
 
 FOLDED_MARKER = "[Compacted "
+_SMALL_PIN_MAX_CHARS = 600
 _APPLIED_PATCH_PREFIX = "Applied patch to:"
 _UNPINNABLE_READ_PREFIXES = (
     FOLDED_MARKER,
@@ -191,6 +192,10 @@ def _is_scratch_path(raw_path: str, workspace_root: Path | None = None) -> bool:
     return norm == ".scratch" or norm.startswith(".scratch/")
 
 
+def _is_incident_artifact_path(norm_path: str) -> bool:
+    return norm_path == "incidents" or norm_path.startswith("incidents/")
+
+
 def _is_unpinnable_read_output(content: str) -> bool:
     return content.startswith(_UNPINNABLE_READ_PREFIXES) or bool(
         _UNPINNABLE_READ_PREFIX_RE.match(content)
@@ -311,9 +316,8 @@ def _select_pinned_read_indices(
         if norm_path:
             seen_paths.add(norm_path)
 
-    selected: list[tuple[int, int]] = []
-    used_chars = 0
-    projected_total = projected_base_chars
+    primary: list[tuple[int, int, int]] = []
+    incidents: list[tuple[int, int, int]] = []
     for idx in range(recent_start - 1, prefix_end - 1, -1):
         norm_path = _candidate_read_path(idx)
         if not norm_path:
@@ -326,14 +330,53 @@ def _select_pinned_read_indices(
             continue
         seen_paths.add(norm_path)
         msg_len = len(messages[idx].content)
-        if used_chars + msg_len > max_chars:
-            continue
         delta = msg_len - len(_fold_tool_message(messages[idx]))
-        selected.append((idx, delta))
-        used_chars += msg_len
-        projected_total += delta
-        if len(selected) >= max_files:
+        entry = (idx, msg_len, delta)
+        if _is_incident_artifact_path(norm_path):
+            incidents.append(entry)
+        else:
+            primary.append(entry)
+
+    selected: list[tuple[int, int]] = []
+    used_chars = 0
+    projected_total = projected_base_chars
+
+    primary_positive: list[tuple[int, int, int]] = []
+    for idx, msg_len, delta in primary:
+        if delta <= 0:
+            if used_chars + msg_len <= max_chars:
+                selected.append((idx, delta))
+                used_chars += msg_len
+                projected_total += delta
+        else:
+            primary_positive.append((idx, msg_len, delta))
+
+    primary_slots = 0
+    overflow_small: list[tuple[int, int, int]] = []
+    for idx, msg_len, delta in primary_positive:
+        if primary_slots < max_files and used_chars + msg_len <= max_chars:
+            selected.append((idx, delta))
+            used_chars += msg_len
+            projected_total += delta
+            primary_slots += 1
+        elif msg_len <= _SMALL_PIN_MAX_CHARS:
+            overflow_small.append((idx, msg_len, delta))
+
+    for idx, msg_len, delta in overflow_small:
+        if used_chars + msg_len <= max_chars:
+            selected.append((idx, delta))
+            used_chars += msg_len
+            projected_total += delta
+
+    inc_slots = max(max_files - len(selected), 0)
+    for idx, msg_len, delta in incidents:
+        if inc_slots <= 0:
             break
+        if used_chars + msg_len <= max_chars:
+            selected.append((idx, delta))
+            used_chars += msg_len
+            projected_total += delta
+            inc_slots -= 1
 
     min_achievable_total = projected_base_chars + sum(
         delta for _, delta in selected if delta < 0
