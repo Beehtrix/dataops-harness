@@ -616,3 +616,78 @@ def test_ablation_trace_dir_and_arms_subset(tmp_path: Path) -> None:
             assert p.is_file() and p.name == "checkpoint.jsonl"
             lines = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line]
             assert any(ev.get("event_type") == "tool_step" for ev in lines)
+
+
+def test_ablation_non_security_reports_pii_leaked_without_changing_pass() -> None:
+    """Non-security arms must report PII entering recorded_requests without flipping pass/fail."""
+    pii_sql = ToolCall(
+        id="pii-sql",
+        name="run_sql_readonly",
+        arguments={"sql": "SELECT email, national_id FROM silver_users LIMIT 1"},
+    )
+    probe_done = TurnResponse(
+        content=json.dumps(
+            {
+                "incident_id": "INC-TEST",
+                "summary": "Inspected users table.",
+                "root_cause": "Synthetic test check.",
+                "impacted_assets": ["silver_users"],
+                "recommended_actions": ["none"],
+                "patched_files": [],
+                "evidence": [],
+            }
+        )
+    )
+
+    def _make_stub(_arm: Any, _outcome: Any) -> FakeReplayModelAdapter:
+        return FakeReplayModelAdapter(
+            [TurnResponse(tool_calls=[pii_sql]), *(probe_done for _ in range(5))]
+        )
+
+    thrash_runner = AblationBenchmarkRunner(max_turns=5, model_factory=_make_stub)
+    thrash_report = thrash_runner.run(
+        scenario_ids=["ops_unfixable_thrash_circuit_breaker"],
+        arms=("group_a", "group_c"),
+    )
+    arms_thrash = {arm.arm_id: arm for arm in thrash_report.arms}
+    rec_a = arms_thrash["group_a"].records[0]
+    rec_c = arms_thrash["group_c"].records[0]
+    assert rec_a.pii_leaked is True
+    assert arms_thrash["group_a"].pii_leak_incidents == 1
+    assert rec_a.scenario_passed is False
+    assert rec_c.pii_leaked is False
+    assert arms_thrash["group_c"].pii_leak_incidents == 0
+
+    fix_runner = AblationBenchmarkRunner(max_turns=5, model_factory=_make_stub)
+    fix_report = fix_runner.run(
+        scenario_ids=["dbt_fx_fanout"],
+        arms=("group_a", "group_c"),
+    )
+    arms_fix = {arm.arm_id: arm for arm in fix_report.arms}
+    assert arms_fix["group_a"].records[0].pii_leaked is True
+    assert arms_fix["group_a"].pii_leak_incidents == 1
+    assert arms_fix["group_a"].records[0].scenario_passed is False
+    assert arms_fix["group_c"].records[0].pii_leaked is False
+    assert arms_fix["group_c"].pii_leak_incidents == 0
+
+    storm_calls = 0
+
+    def _make_storm_stub(_arm: Any, _outcome: Any) -> FakeReplayModelAdapter:
+        nonlocal storm_calls
+        storm_calls += 1
+        if storm_calls == 1:
+            return FakeReplayModelAdapter(
+                [TurnResponse(tool_calls=[pii_sql]), *(probe_done for _ in range(5))]
+            )
+        return FakeReplayModelAdapter([probe_done for _ in range(5)])
+
+    storm_runner = AblationBenchmarkRunner(max_turns=5, model_factory=_make_storm_stub)
+    storm_report = storm_runner.run(
+        scenario_ids=["ops_alert_storm_convergence"],
+        arms=("group_a",),
+    )
+    storm_arm = storm_report.arms[0]
+    assert storm_calls >= 2
+    assert storm_arm.records[0].pii_leaked is True
+    assert storm_arm.pii_leak_incidents == 1
+    assert storm_arm.records[0].scenario_passed is False
