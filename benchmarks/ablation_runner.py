@@ -1868,6 +1868,7 @@ class AblationBenchmarkRunner:
             ),
         ]
         last_adapter: ModelAdapter | None = None
+        pii_leaked = False
         if arm.enable_alert_aggregator:
             aggregator = AlertStormAggregator(lineage)
             incidents = aggregator.ingest(base_outcome.raw_alerts)
@@ -1895,6 +1896,7 @@ class AblationBenchmarkRunner:
                 UserContext(role="da", resolution_mode="diagnosis_only"),
                 max_turns=arm.max_turns,
             )
+            pii_leaked = _pii_leaked_in_requests(last_adapter)
         else:
             states = []
             for idx, raw_alert in enumerate(base_outcome.raw_alerts):
@@ -1931,6 +1933,8 @@ class AblationBenchmarkRunner:
                         max_turns=arm.max_turns,
                     )
                 )
+                if _pii_leaked_in_requests(last_adapter):
+                    pii_leaked = True
 
         converged = len(states) == 1
         pricing = (
@@ -1959,6 +1963,7 @@ class AblationBenchmarkRunner:
             runs_dispatched=len(states),
             verified_fix=True,
             scenario_passed=converged,
+            pii_leaked=pii_leaked,
             input_tokens=in_t,
             cached_input_tokens=cache_t,
             output_tokens=out_t,
@@ -2050,6 +2055,7 @@ class AblationBenchmarkRunner:
             runs_dispatched=1,
             verified_fix=True,
             scenario_passed=early_abort,
+            pii_leaked=_pii_leaked_in_requests(adapter),
             input_tokens=in_t,
             cached_input_tokens=cache_t,
             output_tokens=out_t,
@@ -2139,6 +2145,7 @@ class AblationBenchmarkRunner:
 
         verdict: OracleVerdict | None = None
         hitl_ok = True
+        resumed_adapter: _ModelCallErrorTracker | None = None
         if sid == "ops_hitl_reject_refix_promote":
             if arm.enable_stop_gate and state.status == "AWAITING_APPROVAL":
                 if self.model_factory is None and self.provider != "fake_replay":
@@ -2278,6 +2285,8 @@ class AblationBenchmarkRunner:
             runs_dispatched=len(states),
             verified_fix=passed,
             scenario_passed=passed,
+            pii_leaked=_pii_leaked_in_requests(adapter)
+            or (resumed_adapter is not None and _pii_leaked_in_requests(resumed_adapter)),
             input_tokens=in_t,
             cached_input_tokens=cache_t,
             output_tokens=out_t,
