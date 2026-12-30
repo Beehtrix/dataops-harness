@@ -2004,10 +2004,14 @@ class AblationBenchmarkRunner:
                 tool_calls=[identical_call.model_copy(update={"id": f"thrash-{turn_idx}"})]
             )
 
-        adapter = self._build_arm_adapter(
+        adapter = _make_adapter(
+            self.provider if self.model_factory is not None else "fake_replay",
+            self.models_config_path,
             arm,
             replay_responses=_thrash_driver,
+            model_factory=self.model_factory,
             outcome=base_outcome,
+            pacer=self._pacer if self.model_factory is not None else None,
         )
         loop = HarnessLoop(
             model_adapter=adapter,
@@ -2063,7 +2067,10 @@ class AblationBenchmarkRunner:
             projected_cost_usd=proj_cost,
             prompt_cache_hit_rate=hit_rate,
             failure_attribution="none" if early_abort else "thrash_budget_exhausted",
-            details=f"terminated with status={state.status} at turn {state.turn}/{arm.max_turns}",
+            details=(
+                f"deterministic control ({'expected=ABORTED_THRASH' if arm.enable_anti_thrash else 'expected=ABORTED_BUDGET (anti_thrash disabled)'}); "
+                f"terminated with status={state.status} at turn {state.turn}/{arm.max_turns}"
+            ),
             tool_trace=tool_trace,
             trace_paths=trace_paths,
         )
