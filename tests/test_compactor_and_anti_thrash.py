@@ -2857,3 +2857,193 @@ def test_harness_loop_checkpoints_lone_surrogate_sql_result(tmp_path: Path) -> N
     event_lines = state_jsonl.read_text(encoding="utf-8").splitlines()
     assert len(event_lines) >= 2
     assert all(isinstance(json.loads(line), dict) for line in event_lines)
+
+
+def test_compactor_keeps_short_non_expanding_source_read_over_max_files_and_max_chars(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    short_sql = "select 1 as one"
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(
+        _make_turn_pair(
+            "r_short",
+            "read_file",
+            {"path": "dbt_project/macros/one.sql"},
+            short_sql,
+        )
+    )
+    messages.extend(
+        _make_turn_pair(
+            "r_missing",
+            "read_file",
+            {"path": "dbt_project/macros/missing.sql"},
+            "File not found: dbt_project/macros/missing.sql",
+        )
+    )
+    # 10 newer reads totaling 17,990 chars (leaves only 10 chars free under max_chars=18,000)
+    for idx in range(1, 11):
+        messages.extend(
+            _make_turn_pair(
+                f"big_{idx}",
+                "read_file",
+                {"path": f"spark_jobs/job_{idx}.py"},
+                f"J{idx}=" + ("x" * (1_799 - len(f"J{idx}="))),
+            )
+        )
+    messages.extend(_make_turn_pair("s13", "run_sql_readonly", {"sql": "SELECT 13"}, "res 13"))
+    messages.extend(_make_turn_pair("s14", "run_sql_readonly", {"sql": "SELECT 14"}, "res 14"))
+    state = _make_state(turn=14, messages=messages)
+
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s14", name="run_sql_readonly", arguments={"sql": "SELECT 14"}),
+        ToolResult(tool_call_id="s14", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "r_short") == short_sql
+    assert _tool_output(state, "r_missing").startswith(FOLDED_MARKER)
+    pinned_chars = sum(
+        len(m.content)
+        for m in state.messages[1:-4]
+        if m.role == "tool" and m.tool_name == "read_file" and not m.content.startswith(FOLDED_MARKER)
+    )
+    assert pinned_chars <= 18_000
+    assert sum(len(m.content) for m in state.messages) <= 48_000
+
+    # Control: max_files=0 still disables pinning completely.
+    disabled = ContextCompactorHook(
+        workspace_root=ws,
+        limits=LimitsPolicy(compactor_pin_max_files=0),
+        recent_turns_to_keep=2,
+    )
+    disabled_state = _make_state(
+        turn=14, messages=[m.model_copy(deep=True) for m in messages]
+    )
+    disabled.on_post_tool_use(
+        disabled_state,
+        ToolCall(id="s14", name="run_sql_readonly", arguments={"sql": "SELECT 14"}),
+        ToolResult(tool_call_id="s14", name="run_sql_readonly", output="ok"),
+    )
+    assert _tool_output(disabled_state, "r_short").startswith(FOLDED_MARKER)
+
+
+def test_compactor_keeps_short_core_sql_over_manifest_and_max_files(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    messages: list[Message] = [Message(role="user", content="Investigate")]
+    messages.extend(
+        _make_turn_pair(
+            "r_stg",
+            "read_file",
+            {"path": "dbt_project/models/staging/stg_exchange_rates.sql"},
+            "SELECT * FROM rates\n" + ("a" * 264),
+        )
+    )
+    messages.extend(
+        _make_turn_pair(
+            "r_int",
+            "read_file",
+            {"path": "dbt_project/models/intermediate/int_orders_usd.sql"},
+            "SELECT * FROM orders\n" + ("b" * 471),
+        )
+    )
+    messages.extend(
+        _make_turn_pair(
+            "r_fct",
+            "read_file",
+            {"path": "dbt_project/models/marts/fct_daily_gmv.sql"},
+            "SELECT * FROM gmv\n" + ("c" * 535),
+        )
+    )
+    messages.extend(
+        _make_turn_pair(
+            "r_manifest",
+            "read_file",
+            {"path": "incidents/INC-DEMO/raw_sample_manifest.json"},
+            "{" + ('"k":' + '"v"').ljust(3_680, " ") + "}",
+        )
+    )
+    # 9 newer repo reads (total non-incident = 12 files, <= 18,000 chars)
+    for idx in range(1, 10):
+        messages.extend(
+            _make_turn_pair(
+                f"src_{idx}",
+                "read_file",
+                {"path": f"spark_jobs/job_{idx}.py"},
+                f"def f{idx}():\n    return " + ("d" * 1_400),
+            )
+        )
+    messages.extend(_make_turn_pair("s14", "run_sql_readonly", {"sql": "SELECT 14"}, "res 14"))
+    messages.extend(_make_turn_pair("s15", "run_sql_readonly", {"sql": "SELECT 15"}, "res 15"))
+    state = _make_state(turn=15, messages=messages)
+
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s15", name="run_sql_readonly", arguments={"sql": "SELECT 15"}),
+        ToolResult(tool_call_id="s15", name="run_sql_readonly", output="ok"),
+    )
+
+    for call_id in ("r_stg", "r_int", "r_fct"):
+        assert not _tool_output(state, call_id).startswith(FOLDED_MARKER), call_id
+    assert _tool_output(state, "r_manifest").startswith(FOLDED_MARKER)
+    pinned_chars = sum(
+        len(m.content)
+        for m in state.messages[1:-4]
+        if m.role == "tool" and m.tool_name == "read_file" and not m.content.startswith(FOLDED_MARKER)
+    )
+    assert pinned_chars <= 18_000
+    assert sum(len(m.content) for m in state.messages) <= 48_000
+
+    # Control: when non-incident reads are under max_files and budget fits, manifest stays pinned.
+    small_msgs: list[Message] = [Message(role="user", content="Investigate")]
+    small_msgs.extend(
+        _make_turn_pair(
+            "r_manifest",
+            "read_file",
+            {"path": "incidents/INC-DEMO/raw_sample_manifest.json"},
+            '{"rows": 100}' + (" " * 200),
+        )
+    )
+    small_msgs.extend(
+        _make_turn_pair("r_src", "read_file", {"path": "spark_jobs/job.py"}, "x = 1\n" * 120)
+    )
+    small_msgs.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    small_msgs.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    small_state = _make_state(turn=11, messages=small_msgs)
+    compactor.on_post_tool_use(
+        small_state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+    assert not _tool_output(small_state, "r_manifest").startswith(FOLDED_MARKER)
+
+    # Control: under total_chars_cap pressure, incident manifest is evicted before older source read.
+    evict_msgs: list[Message] = [Message(role="user", content="P" * 46_000)]
+    evict_msgs.extend(
+        _make_turn_pair("r_sql", "read_file", {"path": "dbt_project/models/a.sql"}, "a" * 500)
+    )
+    evict_msgs.extend(
+        _make_turn_pair(
+            "r_manifest",
+            "read_file",
+            {"path": "incidents/INC-DEMO/raw_sample_manifest.json"},
+            "m" * 1_800,
+        )
+    )
+    evict_msgs.extend(_make_turn_pair("s10", "run_sql_readonly", {"sql": "SELECT 10"}, "res 10"))
+    evict_msgs.extend(_make_turn_pair("s11", "run_sql_readonly", {"sql": "SELECT 11"}, "res 11"))
+    evict_state = _make_state(turn=11, messages=evict_msgs)
+    compactor.on_post_tool_use(
+        evict_state,
+        ToolCall(id="s11", name="run_sql_readonly", arguments={"sql": "SELECT 11"}),
+        ToolResult(tool_call_id="s11", name="run_sql_readonly", output="ok"),
+    )
+    assert not _tool_output(evict_state, "r_sql").startswith(FOLDED_MARKER)
+    assert _tool_output(evict_state, "r_manifest").startswith(FOLDED_MARKER)
+    assert sum(len(m.content) for m in evict_state.messages) <= 48_000
