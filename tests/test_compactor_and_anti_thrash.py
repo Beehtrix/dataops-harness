@@ -3047,3 +3047,78 @@ def test_compactor_keeps_short_core_sql_over_manifest_and_max_files(tmp_path: Pa
     assert not _tool_output(evict_state, "r_sql").startswith(FOLDED_MARKER)
     assert _tool_output(evict_state, "r_manifest").startswith(FOLDED_MARKER)
     assert sum(len(m.content) for m in evict_state.messages) <= 48_000
+
+
+def test_compactor_preserves_incident_negative_delta_read_at_total_cap(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    zero_content = "z" * 113
+    tiny_content = "x" * 40
+    messages: list[Message] = [Message(role="user", content="P" * 47_447)]
+    messages.extend(
+        _make_turn_pair("p_old_zero", "read_file", {"path": "dbt_project/models/zero.sql"}, zero_content)
+    )
+    for idx in range(1, 10):
+        messages.extend(
+            _make_turn_pair(
+                f"p{idx}",
+                "read_file",
+                {"path": f"dbt_project/models/t{idx}.sql"},
+                tiny_content,
+            )
+        )
+    messages.extend(
+        _make_turn_pair(
+            "inc_tiny",
+            "read_file",
+            {"path": "incidents/INC-X/state.json"},
+            tiny_content,
+        )
+    )
+    messages.extend(_make_turn_pair("recent0", "run_sql_readonly", {"sql": "SELECT 1"}, "12345"))
+    messages.extend(_make_turn_pair("recent1", "run_sql_readonly", {"sql": "SELECT 2"}, "12345"))
+    assert sum(len(m.content) for m in messages) == 47_970
+    state = _make_state(turn=12, messages=messages)
+
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="recent1", name="run_sql_readonly", arguments={"sql": "SELECT 2"}),
+        ToolResult(tool_call_id="recent1", name="run_sql_readonly", output="ok"),
+    )
+
+    total_chars = sum(len(m.content) for m in state.messages)
+    assert total_chars <= 48_000
+    assert _tool_output(state, "inc_tiny") == tiny_content
+    for idx in range(1, 10):
+        assert _tool_output(state, f"p{idx}") == tiny_content
+
+    # Control: positive-delta incident reads remain demoted below 10 primary reads.
+    demote_msgs: list[Message] = [Message(role="user", content="Investigate")]
+    demote_msgs.extend(
+        _make_turn_pair(
+            "inc_big",
+            "read_file",
+            {"path": "incidents/INC-X/raw_sample_manifest.json"},
+            "m" * 400,
+        )
+    )
+    for idx in range(1, 11):
+        demote_msgs.extend(
+            _make_turn_pair(
+                f"src_{idx}",
+                "read_file",
+                {"path": f"spark_jobs/job_{idx}.py"},
+                f"def f{idx}(): return " + ("a" * 700),
+            )
+        )
+    demote_msgs.extend(_make_turn_pair("s12", "run_sql_readonly", {"sql": "SELECT 12"}, "res 12"))
+    demote_msgs.extend(_make_turn_pair("s13", "run_sql_readonly", {"sql": "SELECT 13"}, "res 13"))
+    demote_state = _make_state(turn=13, messages=demote_msgs)
+    compactor.on_post_tool_use(
+        demote_state,
+        ToolCall(id="s13", name="run_sql_readonly", arguments={"sql": "SELECT 13"}),
+        ToolResult(tool_call_id="s13", name="run_sql_readonly", output="ok"),
+    )
+    assert _tool_output(demote_state, "inc_big").startswith(FOLDED_MARKER)
