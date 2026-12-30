@@ -3122,3 +3122,74 @@ def test_compactor_preserves_incident_negative_delta_read_at_total_cap(tmp_path:
         ToolResult(tool_call_id="s13", name="run_sql_readonly", output="ok"),
     )
     assert _tool_output(demote_state, "inc_big").startswith(FOLDED_MARKER)
+
+
+def _make_batched_read_messages(
+    items: list[tuple[str, str, str]], *, prompt_len: int = 0
+) -> list[Message]:
+    messages: list[Message] = [Message(role="user", content="P" * prompt_len)]
+    for start in range(0, len(items), 15):
+        chunk = items[start : start + 15]
+        calls = [ToolCall(id=cid, name="read_file", arguments={"path": path}) for cid, path, _ in chunk]
+        messages.append(Message(role="assistant", tool_calls=calls))
+        for cid, _, body in chunk:
+            messages.append(
+                Message(role="tool", tool_call_id=cid, tool_name="read_file", content=body)
+            )
+    messages.extend(_make_turn_pair("r0", "run_sql_readonly", {"sql": "SELECT 1"}, "12345"))
+    messages.extend(_make_turn_pair("r1", "run_sql_readonly", {"sql": "SELECT 2"}, "12345"))
+    return messages
+
+
+def test_compactor_incident_negative_delta_does_not_displace_primary_source_read(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    items = [(f"z{idx}", f"dbt_project/z{idx}.sql", "z" * 113) for idx in range(141)]
+    items.append(("t47", "dbt_project/t47.sql", "t" * 47))
+    items.append(("inc", "incidents/INC-X/tiny.json", "i" * 40))
+    items.append(("src", "dbt_project/fct_gmv.sql", "s" * 2_000))
+    messages = _make_batched_read_messages(items, prompt_len=9_000)
+    state = _make_state(turn=14, messages=messages)
+
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="r1", name="run_sql_readonly", arguments={"sql": "SELECT 2"}),
+        ToolResult(tool_call_id="r1", name="run_sql_readonly", output="ok"),
+    )
+
+    assert _tool_output(state, "src") == "s" * 2_000
+    assert _tool_output(state, "inc") == "i" * 40
+    assert _tool_output(state, "t47") == "t" * 47
+    assert sum(len(m.content) for m in state.messages) == 27_030
+
+
+def test_compactor_primary_zero_delta_reads_do_not_starve_incident_negative_delta(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    items = [(f"z{idx}", f"dbt_project/z{idx}.sql", "z" * 113) for idx in range(160)]
+    items.extend(
+        [(f"inc{idx}", f"incidents/INC-X/t{idx}.json", "i" * 40) for idx in range(4)]
+    )
+    base_msgs = _make_batched_read_messages(items, prompt_len=0)
+    prompt_len = 47_970 - sum(len(m.content) for m in base_msgs)
+    base_msgs[0] = Message(role="user", content="P" * prompt_len)
+    assert sum(len(m.content) for m in base_msgs) == 47_970
+    state = _make_state(turn=14, messages=base_msgs)
+
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="r1", name="run_sql_readonly", arguments={"sql": "SELECT 2"}),
+        ToolResult(tool_call_id="r1", name="run_sql_readonly", output="ok"),
+    )
+
+    assert sum(len(m.content) for m in state.messages) <= 48_000
+    for idx in range(4):
+        assert _tool_output(state, f"inc{idx}") == "i" * 40
