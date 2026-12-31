@@ -15,6 +15,7 @@ from src.hooks.anti_thrash import invalidate_folded_signatures, pair_tool_calls_
 from src.hooks.base import PostToolDecision, PostToolUseHook
 
 FOLDED_MARKER = "[Compacted "
+_SMALL_PIN_MAX_CHARS = 600
 _APPLIED_PATCH_PREFIX = "Applied patch to:"
 _UNPINNABLE_READ_PREFIXES = (
     FOLDED_MARKER,
@@ -191,6 +192,10 @@ def _is_scratch_path(raw_path: str, workspace_root: Path | None = None) -> bool:
     return norm == ".scratch" or norm.startswith(".scratch/")
 
 
+def _is_incident_artifact_path(norm_path: str) -> bool:
+    return norm_path == "incidents" or norm_path.startswith("incidents/")
+
+
 def _is_unpinnable_read_output(content: str) -> bool:
     return content.startswith(_UNPINNABLE_READ_PREFIXES) or bool(
         _UNPINNABLE_READ_PREFIX_RE.match(content)
@@ -311,9 +316,8 @@ def _select_pinned_read_indices(
         if norm_path:
             seen_paths.add(norm_path)
 
-    selected: list[tuple[int, int]] = []
-    used_chars = 0
-    projected_total = projected_base_chars
+    primary: list[tuple[int, int, int]] = []
+    incidents: list[tuple[int, int, int]] = []
     for idx in range(recent_start - 1, prefix_end - 1, -1):
         norm_path = _candidate_read_path(idx)
         if not norm_path:
@@ -326,29 +330,124 @@ def _select_pinned_read_indices(
             continue
         seen_paths.add(norm_path)
         msg_len = len(messages[idx].content)
-        if used_chars + msg_len > max_chars:
-            continue
         delta = msg_len - len(_fold_tool_message(messages[idx]))
-        selected.append((idx, delta))
+        entry = (idx, msg_len, delta)
+        if _is_incident_artifact_path(norm_path):
+            incidents.append(entry)
+        else:
+            primary.append(entry)
+
+    selected: list[tuple[int, int, int]] = []
+    selected_ids: set[int] = set()
+    used_chars = 0
+    projected_total = projected_base_chars
+
+    def _try_pin(idx: int, msg_len: int, delta: int) -> bool:
+        nonlocal used_chars, projected_total
+        if used_chars + msg_len > max_chars:
+            return False
+        selected.append((idx, msg_len, delta))
+        selected_ids.add(idx)
         used_chars += msg_len
         projected_total += delta
-        if len(selected) >= max_files:
+        return True
+
+    primary_negative = [entry for entry in primary if entry[2] < 0]
+    primary_zero = [entry for entry in primary if entry[2] == 0]
+    primary_positive = [entry for entry in primary if entry[2] > 0]
+    incident_negative = [entry for entry in incidents if entry[2] < 0]
+    incident_non_negative = [entry for entry in incidents if entry[2] >= 0]
+
+    for idx, msg_len, delta in primary_negative:
+        _try_pin(idx, msg_len, delta)
+
+    primary_slots = 0
+    overflow_small: list[tuple[int, int, int]] = []
+    for idx, msg_len, delta in primary_positive:
+        if primary_slots < max_files and _try_pin(idx, msg_len, delta):
+            primary_slots += 1
+        elif msg_len <= _SMALL_PIN_MAX_CHARS:
+            overflow_small.append((idx, msg_len, delta))
+
+    for idx, msg_len, delta in overflow_small:
+        _try_pin(idx, msg_len, delta)
+
+    for idx, msg_len, delta in incident_negative:
+        _try_pin(idx, msg_len, delta)
+
+    for idx, msg_len, delta in primary_zero:
+        _try_pin(idx, msg_len, delta)
+
+    inc_slots = max(max_files - len(selected), 0)
+    for idx, msg_len, delta in incident_non_negative:
+        if inc_slots <= 0:
             break
+        if _try_pin(idx, msg_len, delta):
+            inc_slots -= 1
 
-    min_achievable_total = projected_base_chars + sum(
-        delta for _, delta in selected if delta < 0
-    )
-    if min_achievable_total > max_total_chars:
-        return set()
+    if projected_total > max_total_chars:
+        kept_non_zero: list[tuple[int, int, int]] = []
+        for entry in selected:
+            if entry[2] == 0:
+                selected_ids.discard(entry[0])
+                used_chars -= entry[1]
+            else:
+                kept_non_zero.append(entry)
+        selected = kept_non_zero
 
-    evict_pos = len(selected) - 1
-    while evict_pos >= 0 and projected_total > max_total_chars:
-        _, delta = selected[evict_pos]
-        if delta > 0:
-            selected.pop(evict_pos)
-            projected_total -= delta
-        evict_pos -= 1
-    return {idx for idx, _ in selected}
+        unselected_negative = [
+            entry
+            for entry in (*primary_negative, *incident_negative)
+            if entry[0] not in selected_ids
+        ]
+
+        def _backfill_negative() -> None:
+            for idx, msg_len, delta in unselected_negative:
+                if idx not in selected_ids:
+                    _try_pin(idx, msg_len, delta)
+
+        _backfill_negative()
+        evict_pos = len(selected) - 1
+        while evict_pos >= 0 and projected_total > max_total_chars:
+            evict_idx, evict_len, evict_delta = selected[evict_pos]
+            if evict_delta > 0:
+                selected.pop(evict_pos)
+                selected_ids.discard(evict_idx)
+                used_chars -= evict_len
+                projected_total -= evict_delta
+                _backfill_negative()
+            evict_pos -= 1
+
+        if projected_total > max_total_chars and len(unselected_negative) > 1:
+            # Keep the surviving original pins. A large backfilled read can
+            # crowd out a smaller one that saves more context within its tier.
+            backfill_ids = {idx for idx, _, _ in unselected_negative}
+            selected = [entry for entry in selected if entry[0] not in backfill_ids]
+            selected_ids.difference_update(backfill_ids)
+            used_chars = sum(msg_len for _, msg_len, _ in selected)
+            projected_total = projected_base_chars + sum(delta for _, _, delta in selected)
+
+            primary_negative_ids = {idx for idx, _, _ in primary_negative}
+            for entry in sorted(
+                unselected_negative,
+                key=lambda entry: (entry[0] not in primary_negative_ids, entry[2]),
+            ):
+                _try_pin(*entry)
+
+        if projected_total > max_total_chars:
+            return set()
+
+        for idx, msg_len, delta in primary_zero:
+            _try_pin(idx, msg_len, delta)
+
+        inc_slots = max(max_files - len(selected), 0)
+        for idx, msg_len, delta in incident_non_negative:
+            if inc_slots <= 0:
+                break
+            if delta == 0 and _try_pin(idx, msg_len, delta):
+                inc_slots -= 1
+
+    return selected_ids
 
 
 class ContextCompactorHook(PostToolUseHook):
