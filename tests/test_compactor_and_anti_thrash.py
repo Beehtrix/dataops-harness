@@ -3563,3 +3563,69 @@ def test_compactor_phase2_evicts_primary_zero_to_fit_negative_delta_backfill(
     assert sum(len(m.content) for m in state.messages) == 47_990
     assert not _tool_output(state, p_inc).startswith(FOLDED_MARKER)
     assert _tool_output(state, "z.sql").startswith(FOLDED_MARKER)
+
+
+def test_compactor_retries_negative_backfill_when_first_choice_exceeds_total_cap(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    registry = ToolRegistry(workspace)
+    small_saving = "incidents/INC-1/manifest_with_long_stem_123456789.json"
+    large_saving = "incidents/INC-1/strong_manifest.json"
+    reads = [
+        (f"dbt_project/models/staging/stg_very_long_model_name_0000000_{i:03d}.sql", 112)
+        for i in range(159)
+    ] + [
+        ("dbt_project/models/one_small_model.sql", 75),
+        ("p.sql", 61),
+        (large_saving, 61),
+        (small_saving, 100),
+        ("z.sql", 56),
+    ]
+    items: list[tuple[str, str, str]] = []
+    for path, size in reads:
+        file = workspace / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        header = f"# {path} (lines 1-1 of 1)\n1: "
+        body = "x" * (size - len(header))
+        if file.suffix == ".json":
+            body = '"' + body[2:] + '"'
+        file.write_text(body, encoding="utf-8")
+        call = ToolCall(id=path, name="read_file", arguments={"path": path})
+        result = registry.execute(call)
+        assert not result.is_error
+        assert len(result.output) == size
+        items.append((path, path, result.output))
+
+    current = ToolCall(id="pending", name="run_sql_readonly", arguments={"sql": "SELECT 1"})
+    pending = ToolResult(tool_call_id=current.id, name=current.name, output="ok")
+    pending_chars = len(pending.output)
+    # The total cap includes the current result, which has not been appended yet.
+    messages = _build_base_targeted_messages(
+        items,
+        base_target=48_183 - pending_chars,
+        batch_size=20,
+    )
+    messages.append(Message(role="assistant", tool_calls=[current]))
+    assert sum(len(message.content) for message in messages) + pending_chars == 47_983
+    state = _make_state(turn=14, messages=messages)
+    hook = ContextCompactorHook(workspace_root=workspace, recent_turns_to_keep=2)
+
+    hook.on_post_tool_use(state, current, pending)
+
+    first_contents = [message.content for message in state.messages]
+    total_chars = sum(len(content) for content in first_contents) + pending_chars
+    assert total_chars <= 48_000
+    assert len(_tool_output(state, large_saving)) == 61
+    assert _tool_output(state, small_saving).startswith(FOLDED_MARKER)
+    pinned_chars = sum(
+        len(message.content)
+        for message in state.messages
+        if message.tool_name == "read_file" and not message.content.startswith(FOLDED_MARKER)
+    )
+    assert pinned_chars <= 18_000
+    fold_runs = state.metadata["compaction"]["fold_runs"]
+    hook.on_post_tool_use(state, current, pending)
+    assert [message.content for message in state.messages] == first_contents
+    assert state.metadata["compaction"]["fold_runs"] == fold_runs
