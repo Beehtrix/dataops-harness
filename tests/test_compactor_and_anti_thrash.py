@@ -3193,3 +3193,195 @@ def test_compactor_primary_zero_delta_reads_do_not_starve_incident_negative_delt
     assert sum(len(m.content) for m in state.messages) <= 48_000
     for idx in range(4):
         assert _tool_output(state, f"inc{idx}") == "i" * 40
+
+
+def _build_base_targeted_messages(
+    items: list[tuple[str, str, str]], *, base_target: int, batch_size: int = 1
+) -> list[Message]:
+    messages: list[Message] = [Message(role="user", content="")]
+    for start in range(0, len(items), batch_size):
+        chunk = items[start : start + batch_size]
+        calls = [ToolCall(id=cid, name="read_file", arguments={"path": path}) for cid, path, _ in chunk]
+        messages.append(Message(role="assistant", tool_calls=calls))
+        for cid, _, body in chunk:
+            messages.append(
+                Message(role="tool", tool_call_id=cid, tool_name="read_file", content=body)
+            )
+    messages.extend(_make_turn_pair("s0", "run_sql_readonly", {"sql": "SELECT 1"}, "ok"))
+    messages.extend(_make_turn_pair("s1", "run_sql_readonly", {"sql": "SELECT 2"}, "ok"))
+    from src.hooks.compactor import _fold_tool_message
+
+    folded_mid = sum(len(_fold_tool_message(m)) for m in messages[1:-4] if m.role == "tool")
+    recent_len = sum(len(m.content) for m in messages[-4:])
+    prompt_len = base_target - folded_mid - recent_len
+    assert prompt_len >= 0
+    messages[0] = Message(role="user", content="P" * prompt_len)
+    return messages
+
+
+def test_compactor_backfills_negative_delta_incidents_when_positive_evicts(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    # ATTACK1a: 5 older 3600C source reads + 4 newer 40C incident delta=-32 reads, base=48050
+    a1a_items = [(f"p{i}", f"dbt_project/p{i}.sql", "p" * 3_600) for i in range(5)] + [
+        (f"inc{i}", f"incidents/INC-X/t{i}.json", "i" * 40) for i in range(4)
+    ]
+    a1a_state = _make_state(
+        turn=14,
+        messages=_build_base_targeted_messages(a1a_items, base_target=48_050),
+    )
+    compactor.on_post_tool_use(
+        a1a_state,
+        ToolCall(id="s1", name="run_sql_readonly", arguments={"sql": "SELECT 2"}),
+        ToolResult(tool_call_id="s1", name="run_sql_readonly", output="ok"),
+    )
+    assert sum(len(m.content) for m in a1a_state.messages) == 47_922
+    for i in range(4):
+        assert _tool_output(a1a_state, f"inc{i}") == "i" * 40
+
+    # ATTACK1c: raw=47870 <= 48000 must not expand past 48000
+    a1c_items = [(f"p{i}", f"dbt_project/p{i}.sql", "p" * 120) for i in range(150)] + [
+        (f"inc{i}", f"incidents/INC-X/t{i}.json", "i" * 40) for i in range(40)
+    ]
+    a1c_msgs = _build_base_targeted_messages(a1c_items, base_target=48_100, batch_size=20)
+    assert sum(len(m.content) for m in a1c_msgs) <= 48_000
+    a1c_state = _make_state(turn=14, messages=a1c_msgs)
+    compactor.on_post_tool_use(
+        a1c_state,
+        ToolCall(id="s1", name="run_sql_readonly", arguments={"sql": "SELECT 2"}),
+        ToolResult(tool_call_id="s1", name="run_sql_readonly", output="ok"),
+    )
+    assert sum(len(m.content) for m in a1c_state.messages) <= 48_000
+
+    # ATTACK2: overflow_small + primary_positive starve incident_negative
+    a2_items = (
+        [(f"o{i}", f"dbt_project/o{i}.sql", "o" * 600) for i in range(10)]
+        + [(f"p{i}", f"dbt_project/p{i}.sql", "p" * 1_200) for i in range(10)]
+        + [(f"inc{i}", f"incidents/INC-X/t{i}.json", "i" * 40) for i in range(4)]
+    )
+    a2_state = _make_state(
+        turn=14,
+        messages=_build_base_targeted_messages(a2_items, base_target=48_050, batch_size=5),
+    )
+    compactor.on_post_tool_use(
+        a2_state,
+        ToolCall(id="s1", name="run_sql_readonly", arguments={"sql": "SELECT 2"}),
+        ToolResult(tool_call_id="s1", name="run_sql_readonly", output="ok"),
+    )
+    assert sum(len(m.content) for m in a2_state.messages) == 47_922
+    for i in range(4):
+        assert _tool_output(a2_state, f"inc{i}") == "i" * 40
+
+    # ATTACK3: preserves surviving 200C primary_positive alongside backfilled incident_negative
+    a3_items = (
+        [(f"p{i}", f"dbt_project/p{i}.sql", "p" * 2_000) for i in range(8)]
+        + [("p8", "dbt_project/p8.sql", "p" * 1_800)]
+        + [("psmall", "dbt_project/small.sql", "s" * 200)]
+        + [(f"inc{i}", f"incidents/INC-X/t{i}.json", "i" * 40) for i in range(4)]
+    )
+    a3_state = _make_state(
+        turn=14,
+        messages=_build_base_targeted_messages(a3_items, base_target=48_020),
+    )
+    compactor.on_post_tool_use(
+        a3_state,
+        ToolCall(id="s1", name="run_sql_readonly", arguments={"sql": "SELECT 2"}),
+        ToolResult(tool_call_id="s1", name="run_sql_readonly", output="ok"),
+    )
+    assert sum(len(m.content) for m in a3_state.messages) == 47_979
+    assert _tool_output(a3_state, "psmall") == "s" * 200
+    for i in range(4):
+        assert _tool_output(a3_state, f"inc{i}") == "i" * 40
+
+
+def test_compactor_backfills_primary_zero_after_positive_eviction(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    compactor = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+
+    # ATTACK4: evicted primary_positive frees budget for 5 primary_zero (113C) reads
+    items = [(f"p{i}", f"dbt_project/p{i}.sql", "p" * 3_600) for i in range(5)] + [
+        (f"z{i}", f"dbt_project/z{i}.sql", "z" * 113) for i in range(5)
+    ]
+    state = _make_state(
+        turn=14,
+        messages=_build_base_targeted_messages(items, base_target=47_950),
+    )
+    compactor.on_post_tool_use(
+        state,
+        ToolCall(id="s1", name="run_sql_readonly", arguments={"sql": "SELECT 2"}),
+        ToolResult(tool_call_id="s1", name="run_sql_readonly", output="ok"),
+    )
+    assert sum(len(m.content) for m in state.messages) == 47_950
+    for i in range(5):
+        assert _tool_output(state, f"z{i}") == "z" * 113
+
+
+@pytest.mark.parametrize(
+    ("name", "sizes", "incident_count", "raw_total"),
+    [
+        ("primary", [3_600] * 4 + [3_486, 114], 1, 65_292),
+        ("overflow", [114] * 157, 9, 47_970),
+    ],
+)
+def test_compactor_real_tool_registry_positive_saturation_keeps_total_cap(
+    tmp_path: Path,
+    name: str,
+    sizes: list[int],
+    incident_count: int,
+    raw_total: int,
+) -> None:
+    ws = tmp_path / name
+    ws.mkdir()
+    reg = ToolRegistry(ws)
+    src = [(f"dbt_project/{'m' * 62}{i}.sql", n) for i, n in enumerate(sizes)]
+    inc = [(f"incidents/t{i}.json", 41) for i in range(incident_count)]
+    items = src + inc
+    messages: list[Message] = [Message(role="user", content="")]
+    for start in range(0, len(items), 21):
+        calls: list[ToolCall] = []
+        results: list[Message] = []
+        for path, length in items[start : start + 21]:
+            fp = ws / path
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            overhead = len(f"# {path} (lines 1-1 of 1)\n1: ")
+            fp.write_text("0" if path.startswith("incidents/") else "-" * (length - overhead))
+            tc = ToolCall(id=path, name="read_file", arguments={"path": path})
+            out = reg.execute(tc)
+            assert not out.is_error and len(out.output) == length
+            calls.append(tc)
+            results.append(Message(role="tool", tool_name=tc.name, tool_call_id=path, content=out.output))
+        messages += [Message(role="assistant", tool_calls=calls), *results]
+    for i in range(3):
+        current = ToolCall(id=f"sql{i}", name="run_sql_readonly", arguments={"sql": "SELECT 1"})
+        messages.append(Message(role="assistant", tool_calls=[current]))
+        if i < 2:
+            messages.append(
+                Message(role="tool", tool_call_id=current.id, tool_name=current.name, content="ok")
+            )
+    messages[0] = Message(
+        role="user",
+        content="P" * (raw_total - 2 - sum(len(m.content) for m in messages)),
+    )
+    state = _make_state(turn=(len(items) + 20) // 21 + 3, cost_usd=1.4, messages=messages)
+    hook = ContextCompactorHook(workspace_root=ws)
+    hook.on_post_tool_use(
+        state,
+        current,
+        ToolResult(tool_call_id=current.id, name=current.name, output="ok"),
+    )
+    total = sum(len(m.content) for m in state.messages) + 2
+    assert total <= 48_000
+    kept_inc = sum(
+        1
+        for m in state.messages
+        if m.tool_name == "read_file"
+        and m.tool_call_id
+        and m.tool_call_id.startswith("incidents/")
+        and not m.content.startswith(FOLDED_MARKER)
+    )
+    assert kept_inc == incident_count
