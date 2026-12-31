@@ -386,6 +386,15 @@ def _select_pinned_read_indices(
             inc_slots -= 1
 
     if projected_total > max_total_chars:
+        kept_non_zero: list[tuple[int, int, int]] = []
+        for entry in selected:
+            if entry[2] == 0:
+                selected_ids.discard(entry[0])
+                used_chars -= entry[1]
+            else:
+                kept_non_zero.append(entry)
+        selected = kept_non_zero
+
         unselected_negative = [
             entry
             for entry in (*primary_negative, *incident_negative)
@@ -397,6 +406,7 @@ def _select_pinned_read_indices(
                 if idx not in selected_ids:
                     _try_pin(idx, msg_len, delta)
 
+        _backfill_negative()
         evict_pos = len(selected) - 1
         while evict_pos >= 0 and projected_total > max_total_chars:
             evict_idx, evict_len, evict_delta = selected[evict_pos]
@@ -412,8 +422,14 @@ def _select_pinned_read_indices(
             return set()
 
         for idx, msg_len, delta in primary_zero:
-            if idx not in selected_ids:
-                _try_pin(idx, msg_len, delta)
+            _try_pin(idx, msg_len, delta)
+
+        inc_slots = max(max_files - len(selected), 0)
+        for idx, msg_len, delta in incident_non_negative:
+            if inc_slots <= 0:
+                break
+            if delta == 0 and _try_pin(idx, msg_len, delta):
+                inc_slots -= 1
 
     return selected_ids
 
