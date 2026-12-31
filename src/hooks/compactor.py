@@ -337,7 +337,8 @@ def _select_pinned_read_indices(
         else:
             primary.append(entry)
 
-    selected: list[tuple[int, int]] = []
+    selected: list[tuple[int, int, int]] = []
+    selected_ids: set[int] = set()
     used_chars = 0
     projected_total = projected_base_chars
 
@@ -345,7 +346,8 @@ def _select_pinned_read_indices(
         nonlocal used_chars, projected_total
         if used_chars + msg_len > max_chars:
             return False
-        selected.append((idx, delta))
+        selected.append((idx, msg_len, delta))
+        selected_ids.add(idx)
         used_chars += msg_len
         projected_total += delta
         return True
@@ -383,20 +385,37 @@ def _select_pinned_read_indices(
         if _try_pin(idx, msg_len, delta):
             inc_slots -= 1
 
-    min_achievable_total = projected_base_chars + sum(
-        delta for _, delta in selected if delta < 0
-    )
-    if min_achievable_total > max_total_chars:
-        return set()
+    if projected_total > max_total_chars:
+        unselected_negative = [
+            entry
+            for entry in (*primary_negative, *incident_negative)
+            if entry[0] not in selected_ids
+        ]
 
-    evict_pos = len(selected) - 1
-    while evict_pos >= 0 and projected_total > max_total_chars:
-        _, delta = selected[evict_pos]
-        if delta > 0:
-            selected.pop(evict_pos)
-            projected_total -= delta
-        evict_pos -= 1
-    return {idx for idx, _ in selected}
+        def _backfill_negative() -> None:
+            for idx, msg_len, delta in unselected_negative:
+                if idx not in selected_ids:
+                    _try_pin(idx, msg_len, delta)
+
+        evict_pos = len(selected) - 1
+        while evict_pos >= 0 and projected_total > max_total_chars:
+            evict_idx, evict_len, evict_delta = selected[evict_pos]
+            if evict_delta > 0:
+                selected.pop(evict_pos)
+                selected_ids.discard(evict_idx)
+                used_chars -= evict_len
+                projected_total -= evict_delta
+                _backfill_negative()
+            evict_pos -= 1
+
+        if projected_total > max_total_chars:
+            return set()
+
+        for idx, msg_len, delta in primary_zero:
+            if idx not in selected_ids:
+                _try_pin(idx, msg_len, delta)
+
+    return selected_ids
 
 
 class ContextCompactorHook(PostToolUseHook):

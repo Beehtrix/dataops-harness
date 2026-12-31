@@ -3322,10 +3322,10 @@ def test_compactor_backfills_primary_zero_after_positive_eviction(tmp_path: Path
 
 
 @pytest.mark.parametrize(
-    ("name", "sizes", "incident_count", "raw_total"),
+    ("name", "sizes", "incident_count", "raw_total", "expected_kept_inc"),
     [
-        ("primary", [3_600] * 4 + [3_486, 114], 1, 65_292),
-        ("overflow", [114] * 157, 9, 47_970),
+        ("primary", [3_600] * 4 + [3_486, 114], 1, 65_292, 1),
+        ("overflow", [114] * 157, 9, 47_970, 8),
     ],
 )
 def test_compactor_real_tool_registry_positive_saturation_keeps_total_cap(
@@ -3334,6 +3334,7 @@ def test_compactor_real_tool_registry_positive_saturation_keeps_total_cap(
     sizes: list[int],
     incident_count: int,
     raw_total: int,
+    expected_kept_inc: int,
 ) -> None:
     ws = tmp_path / name
     ws.mkdir()
@@ -3384,4 +3385,4 @@ def test_compactor_real_tool_registry_positive_saturation_keeps_total_cap(
         and m.tool_call_id.startswith("incidents/")
         and not m.content.startswith(FOLDED_MARKER)
     )
-    assert kept_inc == incident_count
+    assert kept_inc == expected_kept_inc
