@@ -3386,3 +3386,180 @@ def test_compactor_real_tool_registry_positive_saturation_keeps_total_cap(
         and not m.content.startswith(FOLDED_MARKER)
     )
     assert kept_inc == expected_kept_inc
+
+
+def test_compactor_phase2_drops_zero_delta_incident_past_max_files_idempotently(
+    tmp_path: Path,
+) -> None:
+    def _text_for(path: str, n: int) -> str:
+        return "x" * (n - len(f"# {path} (lines 1-1 of 1)\n1: "))
+
+    # SOL zero_backfill + Neon B1_primary_zero + Neon B2_inc_negative
+    reads = (
+        [(f"p{i}.sql", "p" * 3_580) for i in range(5)]
+        + [(f"z{i}.sql", "z" * 113) for i in range(10)]
+        + [("incidents/i.json", "i" + (" " * 32))]
+    )
+    calls = [ToolCall(id=path, name="read_file", arguments={"path": path}) for path, _ in reads]
+    old = [Message(role="tool", tool_call_id=path, tool_name="read_file", content=body) for path, body in reads]
+    from src.hooks.compactor import _fold_tool_message
+
+    prompt = 47_999 - 2 - sum(len(_fold_tool_message(m)) for m in old)
+    messages: list[Message] = [
+        Message(role="user", content="P" * prompt),
+        Message(role="assistant", tool_calls=calls),
+        *old,
+    ]
+    for i in range(3):
+        current = ToolCall(id=f"s{i}", name="run_sql_readonly", arguments={"sql": "SELECT 1"})
+        messages.append(Message(role="assistant", tool_calls=[current]))
+        if i < 2:
+            messages.append(Message(role="tool", tool_call_id=current.id, tool_name=current.name))
+    state = _make_state(turn=14, messages=messages)
+    hook = ContextCompactorHook(workspace_root=tmp_path / "ws_z", recent_turns_to_keep=2)
+    hook.on_post_tool_use(state, current, ToolResult(tool_call_id=current.id, name=current.name, output="ok"))
+    kept1 = [m.tool_call_id for m in state.messages if m.tool_name == "read_file" and not m.content.startswith(FOLDED_MARKER)]
+    assert len(kept1) == 10
+    assert "incidents/i.json" not in kept1
+    fr1 = (state.metadata.get("compaction") or {}).get("fold_runs")
+    hook.on_post_tool_use(state, current, ToolResult(tool_call_id=current.id, name=current.name, output="ok"))
+    kept2 = [m.tool_call_id for m in state.messages if m.tool_name == "read_file" and not m.content.startswith(FOLDED_MARKER)]
+    assert kept2 == kept1
+    assert (state.metadata.get("compaction") or {}).get("fold_runs") == fr1
+
+    for label, files, base_target in (
+        (
+            "b1",
+            [(f"dbt_project/p{i}.sql", _text_for(f"dbt_project/p{i}.sql", 3_580)) for i in range(5)]
+            + [
+                (
+                    f"dbt_project/models/intermediate/int_orders_daily_summary_long_{i:02d}.sql",
+                    _text_for(
+                        f"dbt_project/models/intermediate/int_orders_daily_summary_long_{i:02d}.sql",
+                        113,
+                    ),
+                )
+                for i in range(10)
+            ]
+            + [("incidents/z.json", _text_for("incidents/z.json", 67))],
+            47_950,
+        ),
+        (
+            "b2",
+            [(f"dbt_project/p{i}.sql", _text_for(f"dbt_project/p{i}.sql", 3_585)) for i in range(5)]
+            + [
+                (
+                    f"incidents/INC-2026-0001/artifact_payload_long_name_000000000_{i:02d}.json",
+                    _text_for(
+                        f"incidents/INC-2026-0001/artifact_payload_long_name_000000000_{i:02d}.json",
+                        95,
+                    ),
+                )
+                for i in range(10)
+            ]
+            + [("incidents/z.json", _text_for("incidents/z.json", 67))],
+            48_050,
+        ),
+    ):
+        ws = tmp_path / label
+        ws.mkdir()
+        reg = ToolRegistry(ws)
+        msgs: list[Message] = [Message(role="user", content="")]
+        for i in range(0, len(files), 5):
+            chunk = files[i : i + 5]
+            bcalls: list[ToolCall] = []
+            bres: list[Message] = []
+            for fp_rel, body in chunk:
+                fp = ws / fp_rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(body)
+                tc = ToolCall(id=fp_rel, name="read_file", arguments={"path": fp_rel})
+                out = reg.execute(tc)
+                assert not out.is_error
+                bcalls.append(tc)
+                bres.append(Message(role="tool", tool_call_id=fp_rel, tool_name="read_file", content=out.output))
+            msgs += [Message(role="assistant", tool_calls=bcalls), *bres]
+        for i in range(2):
+            tc = ToolCall(id=f"s{i}", name="run_sql_readonly", arguments={"sql": f"SELECT {i}"})
+            msgs += [Message(role="assistant", tool_calls=[tc]), Message(role="tool", tool_call_id=tc.id, tool_name=tc.name, content="ok")]
+        folded_mid = sum(len(_fold_tool_message(m)) for m in msgs[1:-4] if m.role == "tool")
+        recent_len = sum(len(m.content) for m in msgs[-4:])
+        msgs[0] = Message(role="user", content="P" * (base_target - folded_mid - recent_len))
+        st = _make_state(turn=14, messages=msgs)
+        hk = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+        pe, rs = hk._fold_window_bounds(st.messages)
+        tc_last = ToolCall(id="s1", name="run_sql_readonly", arguments={"sql": "SELECT 1"})
+        tr_last = ToolResult(tool_call_id="s1", name="run_sql_readonly", output="ok")
+        hk.on_post_tool_use(st, tc_last, tr_last)
+        k1 = [m.tool_call_id for m in st.messages[pe:rs] if m.role == "tool" and not m.content.startswith(FOLDED_MARKER)]
+        fr_before = (st.metadata.get("compaction") or {}).get("fold_runs")
+        hk.on_post_tool_use(st, tc_last, tr_last)
+        k2 = [m.tool_call_id for m in st.messages[pe:rs] if m.role == "tool" and not m.content.startswith(FOLDED_MARKER)]
+        assert len(k1) == 10, label
+        assert "incidents/z.json" not in k1, label
+        assert k2 == k1, label
+        assert (st.metadata.get("compaction") or {}).get("fold_runs") == fr_before, label
+
+
+def test_compactor_phase2_evicts_primary_zero_to_fit_negative_delta_backfill(
+    tmp_path: Path,
+) -> None:
+    def _text_for(path: str, n: int) -> str:
+        return "x" * (n - len(f"# {path} (lines 1-1 of 1)\n1: "))
+
+    from src.hooks.compactor import _fold_tool_message
+
+    ws = tmp_path / "real_a"
+    ws.mkdir()
+    reg = ToolRegistry(ws)
+    p_inc = "incidents/INC-2026-0001/long_incident_manifest_0123456789.json"
+    files = (
+        [
+            (
+                f"dbt_project/models/staging/stg_very_long_model_name_0000000_{i:03d}.sql",
+                _text_for(
+                    f"dbt_project/models/staging/stg_very_long_model_name_0000000_{i:03d}.sql",
+                    112,
+                ),
+            )
+            for i in range(159)
+        ]
+        + [
+            ("dbt_project/models/m0.sql", _text_for("dbt_project/models/m0.sql", 72)),
+            ("p.sql", _text_for("p.sql", 58)),
+            (p_inc, _text_for(p_inc, 95)),
+            ("z.sql", _text_for("z.sql", 56)),
+        ]
+    )
+    msgs: list[Message] = [Message(role="user", content="")]
+    for i in range(0, len(files), 20):
+        chunk = files[i : i + 20]
+        calls: list[ToolCall] = []
+        res: list[Message] = []
+        for fp_rel, body in chunk:
+            fp = ws / fp_rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(body)
+            tc = ToolCall(id=fp_rel, name="read_file", arguments={"path": fp_rel})
+            out = reg.execute(tc)
+            assert not out.is_error
+            calls.append(tc)
+            res.append(Message(role="tool", tool_call_id=fp_rel, tool_name="read_file", content=out.output))
+        msgs += [Message(role="assistant", tool_calls=calls), *res]
+    for i in range(2):
+        tc = ToolCall(id=f"s{i}", name="run_sql_readonly", arguments={"sql": f"SELECT {i}"})
+        msgs += [Message(role="assistant", tool_calls=[tc]), Message(role="tool", tool_call_id=tc.id, tool_name=tc.name, content="ok")]
+    folded_mid = sum(len(_fold_tool_message(m)) for m in msgs[1:-4] if m.role == "tool")
+    recent_len = sum(len(m.content) for m in msgs[-4:])
+    msgs[0] = Message(role="user", content="P" * (48_170 - folded_mid - recent_len))
+    assert sum(len(m.content) for m in msgs) == 47_992
+    state = _make_state(turn=14, messages=msgs)
+    hook = ContextCompactorHook(workspace_root=ws, recent_turns_to_keep=2)
+    hook.on_post_tool_use(
+        state,
+        ToolCall(id="s1", name="run_sql_readonly", arguments={"sql": "SELECT 1"}),
+        ToolResult(tool_call_id="s1", name="run_sql_readonly", output="ok"),
+    )
+    assert sum(len(m.content) for m in state.messages) == 47_990
+    assert not _tool_output(state, p_inc).startswith(FOLDED_MARKER)
+    assert _tool_output(state, "z.sql").startswith(FOLDED_MARKER)
