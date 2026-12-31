@@ -418,6 +418,22 @@ def _select_pinned_read_indices(
                 _backfill_negative()
             evict_pos -= 1
 
+        if projected_total > max_total_chars and len(unselected_negative) > 1:
+            # Keep the surviving original pins. A large backfilled read can
+            # crowd out a smaller one that saves more context within its tier.
+            backfill_ids = {idx for idx, _, _ in unselected_negative}
+            selected = [entry for entry in selected if entry[0] not in backfill_ids]
+            selected_ids.difference_update(backfill_ids)
+            used_chars = sum(msg_len for _, msg_len, _ in selected)
+            projected_total = projected_base_chars + sum(delta for _, _, delta in selected)
+
+            primary_negative_ids = {idx for idx, _, _ in primary_negative}
+            for entry in sorted(
+                unselected_negative,
+                key=lambda entry: (entry[0] not in primary_negative_ids, entry[2]),
+            ):
+                _try_pin(*entry)
+
         if projected_total > max_total_chars:
             return set()
 
